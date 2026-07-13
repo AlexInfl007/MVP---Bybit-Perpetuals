@@ -1,90 +1,38 @@
 import { NextRequest, NextResponse } from "next/server";
 import { rawToCandles, runAdvancedBacktest } from "@/lib/backtest-engine";
+import { fetchBybit, requireCandleList, safeMessage } from "@/lib/bybit-client";
+import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
+import { INTERVAL_MS, isSupportedInterval, isSupportedSymbol } from "@/lib/strategy-config";
 import type { RawCandle } from "@/lib/market";
 
-const API = "https://api.bybit.com/v5/market/kline";
-const symbols = new Set([
-  "BTCUSDT",
-  "ETHUSDT",
-  "SOLUSDT",
-  "BNBUSDT",
-  "XRPUSDT",
-  "DOGEUSDT",
-  "TONUSDT",
-  "ADAUSDT",
-]);
-const intervals = new Set(["1", "5", "15", "60"]);
-const intervalMs: Record<string, number> = {
-  "1": 60000,
-  "5": 300000,
-  "15": 900000,
-  "60": 3600000,
-};
-
-async function page(
-  symbol: string,
-  interval: string,
-  end: number,
-  attempt = 0,
-): Promise<RawCandle[]> {
-  try {
-    const response = await fetch(
-      `${API}?category=linear&symbol=${symbol}&interval=${interval}&end=${end}&limit=1000`,
-      { next: { revalidate: 300 }, signal: AbortSignal.timeout(10000) },
-    );
-    if (!response.ok) throw new Error(`Bybit HTTP ${response.status}`);
-    const payload = await response.json();
-    if (payload.retCode !== 0 || !Array.isArray(payload.result?.list))
-      throw new Error(payload.retMsg || "Invalid Bybit history response");
-    return payload.result.list as RawCandle[];
-  } catch (error) {
-    if (attempt >= 2) throw error;
-    await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** attempt));
-    return page(symbol, interval, end, attempt + 1);
-  }
-}
+export const maxDuration = 60;
 
 export async function GET(request: NextRequest) {
-  const symbol = request.nextUrl.searchParams.get("symbol") || "BTCUSDT",
-    interval = request.nextUrl.searchParams.get("interval") || "15";
-  if (!symbols.has(symbol) || !intervals.has(interval))
-    return NextResponse.json(
-      { error: "Unsupported backtest market" },
-      { status: 400 },
-    );
-  const startedAt = Date.now(),
-    rows = new Map<string, RawCandle>();
+  const limit = consumeRateLimit(requestKey(request, "backtest"), 8, 60_000);
+  if (!limit.allowed) return NextResponse.json({ error: "Too many backtest requests" }, { status: 429, headers: { "Retry-After": String(Math.ceil((limit.resetAt - Date.now()) / 1_000)) } });
+  const requestId = crypto.randomUUID();
+  const symbol = (request.nextUrl.searchParams.get("symbol") || "BTCUSDT").toUpperCase();
+  const interval = request.nextUrl.searchParams.get("interval") || "15";
+  if (!isSupportedSymbol(symbol) || !isSupportedInterval(interval))
+    return NextResponse.json({ error: "Unsupported symbol or interval", requestId }, { status: 400 });
+  const startedAt = Date.now();
+  const rows = new Map<string, RawCandle>();
   try {
-    let end =
-      Math.floor(Date.now() / intervalMs[interval]) * intervalMs[interval] - 1;
-    for (let index = 0; index < 3; index += 1) {
-      const batch = await page(symbol, interval, end);
+    let end = Math.floor(Date.now() / INTERVAL_MS[interval]) * INTERVAL_MS[interval] - 1;
+    for (let index = 0; index < 4; index += 1) {
+      const result = await fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&end=${end}&limit=1000`);
+      const batch = requireCandleList(result) as RawCandle[];
       if (!batch.length) break;
       for (const row of batch) rows.set(row[0], row);
-      end = Math.min(...batch.map((row) => +row[0])) - 1;
+      end = Math.min(...batch.map((row) => Number(row[0]))) - 1;
     }
-    const candles = rawToCandles([...rows.values()]);
-    if (candles.length < 500)
-      throw new Error(`Insufficient history: ${candles.length} candles`);
-    const result = runAdvancedBacktest(symbol, interval, candles);
-    return NextResponse.json(result, {
-      headers: {
-        "Cache-Control": "private, max-age=300",
-        "Server-Timing": `history;dur=${Date.now() - startedAt}`,
-      },
+    const candles = rawToCandles([...rows.values()], interval);
+    if (candles.length < 500) throw new Error(`Insufficient history: ${candles.length} candles`);
+    return NextResponse.json(runAdvancedBacktest(symbol, interval, candles), {
+      headers: { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=60", "Server-Timing": `history;dur=${Date.now() - startedAt}`, "X-Request-Id": requestId },
     });
   } catch (error) {
-    console.error("[api/backtest] failed", {
-      symbol,
-      interval,
-      durationMs: Date.now() - startedAt,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return NextResponse.json(
-      {
-        error: error instanceof Error ? error.message : "Backtest unavailable",
-      },
-      { status: 502 },
-    );
+    console.error("[api/backtest] failed", { requestId, symbol, interval, durationMs: Date.now() - startedAt, error: error instanceof Error ? error.message : String(error) });
+    return NextResponse.json({ error: safeMessage(error, "Backtest unavailable"), requestId }, { status: 502, headers: { "Cache-Control": "no-store", "X-Request-Id": requestId } });
   }
 }

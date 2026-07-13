@@ -1,6 +1,8 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  DataHealthView,
+  DiagnosticsView,
   ScannerView,
   SignalsView,
   type SignalRecord,
@@ -20,8 +22,10 @@ import {
   type StreamEvent,
   type StreamStatus,
 } from "@/hooks/use-bybit-stream";
+import { INTERVAL_MS, STRATEGY, type SupportedInterval } from "@/lib/strategy-config";
+import { createBrowserSignalRepository, reconcileSignals } from "@/lib/signal-store";
 
-const tabs = ["Terminal", "Scanner", "Signals", "Backtest"] as const;
+const tabs = ["Terminal", "Scanner", "Signals", "Diagnostics", "Data Health", "Backtest"] as const;
 const timeframes = [
   ["1", "1m"],
   ["5", "5m"],
@@ -39,15 +43,16 @@ const symbols = [
   "ADAUSDT",
 ] as const;
 
+const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v2");
+
 function CandleChart({
   candles,
-  upper,
-  lower,
+  analysis,
 }: {
   candles: Candle[];
-  upper: number;
-  lower: number;
+  analysis: NonNullable<ReturnType<typeof analyze>>;
 }) {
+  const { upper, lower } = analysis;
   const data = candles.slice(-72);
   if (!data.length)
     return <div className="chart-loading">Ожидание рыночных данных…</div>;
@@ -67,6 +72,7 @@ function CandleChart({
       viewBox={`0 0 ${width} ${height}`}
       preserveAspectRatio="none"
       aria-label="Candlestick chart"
+      role="img"
     >
       <defs>
         <linearGradient id="zone-fade" x1="0" y1="0" x2="1" y2="0">
@@ -75,14 +81,10 @@ function CandleChart({
         </linearGradient>
       </defs>
       {[0.2, 0.4, 0.6, 0.8].map((point) => (
-        <line
-          key={point}
-          x1="0"
-          x2={width}
-          y1={height * point}
-          y2={height * point}
-          className="grid"
-        />
+        <g key={point}>
+          <line x1="0" x2={width} y1={height * point} y2={height * point} className="grid" />
+          <text x="6" y={height * point - 4} className="axis-label">{formatPrice(max - (max - min) * point)}</text>
+        </g>
       ))}
       <rect
         x="0"
@@ -104,6 +106,7 @@ function CandleChart({
         const color = item.c >= item.o ? "#13d99b" : "#f45b77";
         return (
           <g key={item.t}>
+            <title>{`${new Date(item.t).toLocaleString("ru-RU")} · O ${formatPrice(item.o)} H ${formatPrice(item.h)} L ${formatPrice(item.l)} C ${formatPrice(item.c)} · V ${compact(item.v)}`}</title>
             <line
               x1={x(index)}
               x2={x(index)}
@@ -121,6 +124,18 @@ function CandleChart({
           </g>
         );
       })}
+      {[0, Math.floor((data.length - 1) / 2), data.length - 1].map((index) => (
+        <text key={`time-${data[index].t}`} x={x(index)} y={height - 5} textAnchor={index === 0 ? "start" : index === data.length - 1 ? "end" : "middle"} className="axis-label">
+          {new Date(data[index].t).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}
+        </text>
+      ))}
+      {analysis.candidate && ([
+        ["ENTRY", analysis.candidate.entry, "entry-line"],
+        ["STOP", analysis.candidate.stop, "stop-line"],
+        ["TARGET", analysis.candidate.target, "target-line"],
+      ] as const).map(([label, value, className]) => (
+        <g key={label}><line x1="0" x2={width} y1={y(value)} y2={y(value)} className={className} /><text x={width - 8} y={y(value) - 4} textAnchor="end" className="axis-label">{label} · {formatPrice(value)}</text></g>
+      ))}
       <text
         x={width - 8}
         y={y(upper) - 10}
@@ -149,11 +164,14 @@ export default function Terminal() {
     [loading, setLoading] = useState(true),
     [latency, setLatency] = useState(0),
     [tab, setTab] = useState<(typeof tabs)[number]>("Terminal"),
-    [signals, setSignals] = useState<SignalRecord[]>([]),
+    [signals, setSignals] = useState<SignalRecord[]>(() => signalRepository.load()),
     [validation, setValidation] = useState<
       Record<string, AdvancedBacktestResult["verdict"]>
     >({});
   const requestRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    signalRepository.save(signals.slice(0, 200));
+  }, [signals]);
   const load = useCallback(async () => {
     requestRef.current?.abort();
     const controller = new AbortController();
@@ -200,12 +218,21 @@ export default function Terminal() {
       setError("");
       setLatency(Math.round(performance.now() - started));
       const nextAnalysis = analyze(parseCandles(nextMarket), nextMarket);
-      const validationKey = `${symbol}:${interval}`;
+      const candidate = nextAnalysis?.candidate;
+      setSignals((current) => reconcileSignals(
+        current,
+        symbol,
+        interval,
+        Number(nextMarket.ticker.lastPrice),
+        nextMarket.receivedAt,
+        INTERVAL_MS[interval as SupportedInterval],
+        STRATEGY.maxHoldingCandles,
+      ));
       if (
         nextAnalysis &&
-        nextAnalysis.score >= 70 &&
-        nextAnalysis.signal !== "WAIT FOR CONFIRMATION" &&
-        validation[validationKey] === "PASS"
+        candidate?.accepted &&
+        nextMarket.status !== "stale" &&
+        nextMarket.status !== "error"
       ) {
         const id = `${symbol}-${interval}-${nextAnalysis.last.t}-${nextAnalysis.signal}`;
         setSignals((current) =>
@@ -216,10 +243,17 @@ export default function Terminal() {
                   id,
                   symbol,
                   interval,
-                  signal: nextAnalysis.signal,
+                  signal: candidate.setup,
                   score: nextAnalysis.score,
                   price: nextAnalysis.last.c,
+                  stop: candidate.stop,
+                  target: candidate.target,
                   createdAt: nextMarket.receivedAt,
+                  candleTime: nextAnalysis.last.t,
+                  status: "CONFIRMED" as const,
+                  reasons: candidate.reasons,
+                  strategyVersion: STRATEGY.version,
+                  parameterVersion: STRATEGY.parameterVersion,
                 },
                 ...current,
               ].slice(0, 50),
@@ -231,7 +265,7 @@ export default function Terminal() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [symbol, interval, validation]);
+  }, [symbol, interval]);
   useEffect(() => {
     const initialTimer = window.setTimeout(load, 600);
     const timer = window.setInterval(load, 30000);
@@ -253,6 +287,8 @@ export default function Terminal() {
               receivedAt: event.receivedAt,
               symbol,
               interval,
+              status: "loading",
+              degraded: ["REST snapshot pending"],
               klines: [],
               orderbook: { b: [], a: [], ts: event.receivedAt },
               ticker: {
@@ -264,6 +300,10 @@ export default function Terminal() {
                 openInterest: "0",
               },
               oi: [],
+              ratio: [],
+              funding: [],
+              trades: [],
+              health: {},
             };
       if (event.type === "ticker")
         return {
@@ -311,7 +351,10 @@ export default function Terminal() {
     change = +(activeMarket?.ticker.price24hPcnt || 0) * 100;
   const validationVerdict = validation[`${symbol}:${interval}`];
   const signalQualified = Boolean(
-    analysis && analysis.score >= 70 && validationVerdict === "PASS",
+    analysis?.candidate?.accepted &&
+      activeMarket &&
+      activeMarket.status !== "stale" &&
+      activeMarket.status !== "error",
   );
   const liveAsks =
     analysis?.asks ??
@@ -379,6 +422,7 @@ export default function Terminal() {
                     key={value}
                     className={interval === value ? "active" : ""}
                     onClick={() => setTimeframe(value)}
+                    aria-pressed={interval === value}
                   >
                     {label}
                   </button>
@@ -393,8 +437,7 @@ export default function Terminal() {
             ) : analysis ? (
               <CandleChart
                 candles={candles}
-                upper={analysis.upper}
-                lower={analysis.lower}
+                analysis={analysis}
               />
             ) : (
               <div className="chart-loading">
@@ -423,11 +466,7 @@ export default function Terminal() {
                 <div>
                   <small>SIGNAL SCORE</small>
                   <b>
-                    {signalQualified
-                      ? "HIGH CONVICTION"
-                      : analysis && analysis.score >= 70
-                        ? "VALIDATION REQUIRED"
-                        : "WAITING"}
+                    {signalQualified ? "QUALITY GATES PASSED" : "WAITING"}
                   </b>
                   <p>Rule-based confluence model</p>
                 </div>
@@ -435,16 +474,16 @@ export default function Terminal() {
               <div className="signal">
                 <small>ACTIVE SCENARIO</small>
                 <b>
-                  {analysis && analysis.score >= 70 && !signalQualified
-                    ? `FILTERED · ${analysis.signal}`
+                  {analysis?.candidate && !signalQualified
+                    ? `FILTERED · ${analysis.candidate.setup}`
                     : analysis?.signal || "ANALYZING"}
                 </b>
                 <p>
-                  {analysis && analysis.score >= 70 && !signalQualified
-                    ? `Historical gate: ${validationVerdict ?? "NOT RUN"}. Open Backtest to validate out-of-sample expectancy.`
-                    : analysis?.signal.includes("LONG")
-                      ? "Volume, structure and order book support align."
-                      : "No high-quality entry is confirmed."}
+                  {analysis?.candidate && !signalQualified
+                    ? analysis.candidate.rejectionReasons.join(" · ")
+                    : signalQualified
+                      ? `Closed-candle setup confirmed. Historical evidence: ${validationVerdict ?? "NOT RUN"}.`
+                      : "No supported setup on the latest closed candle."}
                 </p>
               </div>
               <div className="risk">
@@ -520,6 +559,8 @@ export default function Terminal() {
             />
           )}{" "}
           {tab === "Signals" && <SignalsView records={signals} />}{" "}
+          {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} />}{" "}
+          {tab === "Data Health" && <DataHealthView market={activeMarket} />}{" "}
           {tab === "Backtest" && (
             <AdvancedBacktestView
               symbol={symbol}
@@ -564,6 +605,7 @@ function Header({
           <button
             className={tab === item ? "active" : ""}
             onClick={() => setTab(item)}
+            aria-pressed={tab === item}
             key={item}
           >
             {item}

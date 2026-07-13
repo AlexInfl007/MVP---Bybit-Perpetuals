@@ -1,38 +1,71 @@
-export type RawCandle = [
-  string,
-  string,
-  string,
-  string,
-  string,
-  string,
-  string,
-];
+import {
+  INTERVAL_MS,
+  STRATEGY,
+  isSupportedInterval,
+  type SupportedInterval,
+} from "./strategy-config.ts";
+
+export type RawCandle = [string, string, string, string, string, string, string];
+export type DataStatus = "loading" | "live" | "stale" | "degraded" | "error";
+
+export type SourceHealth = {
+  status: DataStatus;
+  updatedAt: number | null;
+  message?: string;
+};
 
 export type Market = {
   source: string;
   receivedAt: number;
   symbol: string;
   interval: string;
+  status: DataStatus;
+  degraded: string[];
   klines: RawCandle[];
   orderbook: { b: string[][]; a: string[][]; ts: number };
   ticker: {
     lastPrice: string;
+    markPrice?: string;
     price24hPcnt: string;
     turnover24h: string;
+    volume24h?: string;
     fundingRate: string;
     nextFundingTime: string;
     openInterest: string;
+    openInterestValue?: string;
   };
   oi: { openInterest: string; timestamp: string }[];
+  ratio: { buyRatio: string; sellRatio: string; timestamp: string }[];
+  funding: { fundingRate: string; fundingRateTimestamp: string }[];
+  trades: { execId: string; price: string; size: string; side: string; time: string }[];
+  health: Record<string, SourceHealth>;
 };
 
-export type Candle = {
-  t: number;
-  o: number;
-  h: number;
-  l: number;
-  c: number;
-  v: number;
+export type Candle = { t: number; o: number; h: number; l: number; c: number; v: number; turnover?: number };
+export type MarketRegime =
+  | "TREND_UP"
+  | "TREND_DOWN"
+  | "RANGE"
+  | "LOW_VOLATILITY"
+  | "VOLATILITY_EXPANSION"
+  | "HIGH_VOLATILITY"
+  | "POSSIBLE_SQUEEZE"
+  | "POSSIBLE_REVERSAL"
+  | "UNCERTAIN";
+export type SetupId = "LIQUIDITY_RECLAIM_LONG" | "MOMENTUM_BREAKOUT_LONG";
+export type PipelineStage = { stage: string; passed: boolean; reason: string };
+export type Candidate = {
+  setup: SetupId;
+  accepted: boolean;
+  reasons: string[];
+  rejectionReasons: string[];
+  score: number;
+  entry: number;
+  stop: number;
+  target: number;
+  riskReward: number;
+  regime: MarketRegime;
+  stages: PipelineStage[];
 };
 
 export type Analysis = {
@@ -43,177 +76,207 @@ export type Analysis = {
   oiChange: number;
   momentum: number;
   volRatio: number;
+  atr: number;
   score: number;
-  signal:
-    | "CONFIRMED KNIFE LONG"
-    | "MOMENTUM LONG"
-    | "LIQUIDITY SWEEP"
-    | "WAIT FOR CONFIRMATION";
+  signal: SetupId | "WAIT_FOR_CONFIRMATION";
   bids: number[][];
   asks: number[][];
-  regime: "EXPANSION" | "CONTRACTION" | "BALANCED";
+  regime: MarketRegime;
+  candidate: Candidate | null;
+  diagnostics: PipelineStage[];
+  candleCount: number;
+  closedThrough: number;
 };
 
-export function parseCandles(market: Market | null): Candle[] {
-  return (
-    market?.klines
-      .map((x) => ({
-        t: +x[0],
-        o: +x[1],
-        h: +x[2],
-        l: +x[3],
-        c: +x[4],
-        v: +x[5],
-      }))
-      .reverse() ?? []
-  );
+export type NormalizationResult = {
+  candles: Candle[];
+  duplicates: number;
+  invalid: number;
+  gaps: number;
+  openCandles: number;
+};
+
+const finitePositive = (value: number) => Number.isFinite(value) && value > 0;
+
+export function normalizeCandles(
+  rows: RawCandle[],
+  interval: string,
+  now = Date.now(),
+  closedOnly = true,
+): NormalizationResult {
+  if (!isSupportedInterval(interval))
+    return { candles: [], duplicates: 0, invalid: rows.length, gaps: 0, openCandles: 0 };
+  const step = INTERVAL_MS[interval];
+  const byTimestamp = new Map<number, Candle>();
+  let invalid = 0;
+  let duplicates = 0;
+  let openCandles = 0;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 7) {
+      invalid += 1;
+      continue;
+    }
+    const candle: Candle = {
+      t: Number(row[0]), o: Number(row[1]), h: Number(row[2]), l: Number(row[3]),
+      c: Number(row[4]), v: Number(row[5]), turnover: Number(row[6]),
+    };
+    const valid = Number.isInteger(candle.t) && finitePositive(candle.o) &&
+      finitePositive(candle.h) && finitePositive(candle.l) && finitePositive(candle.c) &&
+      Number.isFinite(candle.v) && candle.v >= 0 && candle.h >= Math.max(candle.o, candle.c) &&
+      candle.l <= Math.min(candle.o, candle.c) && candle.h >= candle.l;
+    if (!valid) { invalid += 1; continue; }
+    if (candle.t + step > now) {
+      openCandles += 1;
+      if (closedOnly) continue;
+    }
+    if (byTimestamp.has(candle.t)) duplicates += 1;
+    byTimestamp.set(candle.t, candle);
+  }
+  const candles = [...byTimestamp.values()].sort((a, b) => a.t - b.t);
+  let gaps = 0;
+  for (let index = 1; index < candles.length; index += 1)
+    if (candles[index].t - candles[index - 1].t !== step) gaps += 1;
+  return { candles, duplicates, invalid, gaps, openCandles };
 }
 
-export function analyze(
-  candles: Candle[],
-  market: Market | null,
-): Analysis | null {
-  if (candles.length < 30 || !market) return null;
+export function parseCandles(market: Market | null, now = Date.now()): Candle[] {
+  return market ? normalizeCandles(market.klines, market.interval, now, true).candles : [];
+}
+
+export function ema(values: number[], period: number): number[] {
+  if (!values.length) return [];
+  const alpha = 2 / (period + 1);
+  const output = new Array<number>(values.length);
+  let current = values[0];
+  for (let index = 0; index < values.length; index += 1) {
+    current = index === 0 ? values[index] : values[index] * alpha + current * (1 - alpha);
+    output[index] = current;
+  }
+  return output;
+}
+
+export function atr(candles: Candle[], period: number = STRATEGY.atrPeriod): number[] {
+  const ranges = candles.map((candle, index) => index === 0
+    ? candle.h - candle.l
+    : Math.max(candle.h - candle.l, Math.abs(candle.h - candles[index - 1].c), Math.abs(candle.l - candles[index - 1].c)));
+  return ema(ranges, period);
+}
+
+export function classifyRegime(candles: Candle[], index = candles.length - 1): MarketRegime {
+  if (index < STRATEGY.slowEma + 5) return "UNCERTAIN";
+  const sample = candles.slice(0, index + 1);
+  const closes = sample.map((item) => item.c);
+  const fast = ema(closes, STRATEGY.fastEma);
+  const slow = ema(closes, STRATEGY.slowEma);
+  const volatility = atr(sample);
+  const current = sample[index];
+  const atrPct = (volatility[index] / current.c) * 100;
+  const recentAtr = volatility.slice(Math.max(0, index - 20), index);
+  const averageAtr = recentAtr.reduce((sum, value) => sum + value, 0) / (recentAtr.length || 1);
+  const expanding = volatility[index] > averageAtr * 1.25;
+  if (atrPct > 3) return "HIGH_VOLATILITY";
+  if (atrPct < STRATEGY.minAtrPercent) return "LOW_VOLATILITY";
+  if (expanding) return "VOLATILITY_EXPANSION";
+  if (fast[index] > slow[index] && slow[index] > slow[index - 5]) return "TREND_UP";
+  if (fast[index] < slow[index] && slow[index] < slow[index - 5]) return "TREND_DOWN";
+  const band = Math.max(...closes.slice(-30)) / Math.min(...closes.slice(-30)) - 1;
+  return band < atrPct / 100 * 8 ? "RANGE" : "UNCERTAIN";
+}
+
+export function detectCandidate(candles: Candle[], index = candles.length - 1): Candidate | null {
+  if (index < Math.max(STRATEGY.slowEma + 5, STRATEGY.historyWindow)) return null;
+  const signal = candles[index];
+  const history = candles.slice(index - STRATEGY.historyWindow, index);
+  const closes = candles.slice(0, index + 1).map((item) => item.c);
+  const fast = ema(closes, STRATEGY.fastEma);
+  const slow = ema(closes, STRATEGY.slowEma);
+  const volatility = atr(candles.slice(0, index + 1));
+  const currentAtr = volatility[index];
+  const priorLow = Math.min(...history.map((item) => item.l));
+  const priorHigh = Math.max(...history.map((item) => item.h));
+  const averageVolume = history.reduce((sum, item) => sum + item.v, 0) / history.length;
+  const volumeRatio = signal.v / (averageVolume || 1);
+  const atrPercent = (currentAtr / signal.c) * 100;
+  const reclaim = signal.l < priorLow && signal.c > priorLow && signal.c > signal.o && volumeRatio >= STRATEGY.minVolumeRatio;
+  const breakout = signal.c > priorHigh && signal.c > signal.o && volumeRatio >= STRATEGY.breakoutVolumeRatio;
+  if (!reclaim && !breakout) return null;
+  const setup: SetupId = reclaim ? "LIQUIDITY_RECLAIM_LONG" : "MOMENTUM_BREAKOUT_LONG";
+  const regime = classifyRegime(candles, index);
+  const trendAligned = fast[index] > slow[index] && slow[index] > slow[index - 5];
+  const regimeAllowed = regime === "TREND_UP" || regime === "VOLATILITY_EXPANSION" || (reclaim && regime === "RANGE");
+  const volatilityAllowed = atrPercent >= STRATEGY.minAtrPercent && atrPercent <= STRATEGY.maxAtrPercent;
+  const entry = signal.c;
+  const stop = Math.min(signal.l, entry - currentAtr * STRATEGY.stopAtrMultiple);
+  const risk = entry - stop;
+  const target = entry + risk * STRATEGY.targetR;
+  const riskReward = risk > 0 ? (target - entry) / risk : 0;
+  const riskAllowed = risk > 0 && risk / entry <= 0.04 && riskReward >= STRATEGY.minRiskReward;
+  const stages: PipelineStage[] = [
+    { stage: "formation", passed: true, reason: reclaim ? "Sweep and reclaim of the prior low" : "Close above prior high with volume" },
+    { stage: "volume", passed: volumeRatio >= (reclaim ? STRATEGY.minVolumeRatio : STRATEGY.breakoutVolumeRatio), reason: `Volume ${volumeRatio.toFixed(2)}×` },
+    { stage: "regime", passed: regimeAllowed, reason: `${regime}${trendAligned ? " · trend aligned" : ""}` },
+    { stage: "volatility", passed: volatilityAllowed, reason: `ATR ${atrPercent.toFixed(2)}%` },
+    { stage: "risk", passed: riskAllowed, reason: risk > 0 ? `Risk ${(risk / entry * 100).toFixed(2)}% · ${riskReward.toFixed(1)}R` : "Invalid stop distance" },
+  ];
+  const rejectionReasons = stages.filter((item) => !item.passed).map((item) => `${item.stage}: ${item.reason}`);
+  const reasons = stages.filter((item) => item.passed).map((item) => item.reason);
+  const score = Math.min(92, 45 + stages.filter((item) => item.passed).length * 9 + (trendAligned ? 5 : 0));
+  return { setup, accepted: rejectionReasons.length === 0 && score >= STRATEGY.liveQualityThreshold, reasons, rejectionReasons, score, entry, stop, target, riskReward, regime, stages };
+}
+
+export function analyze(candles: Candle[], market: Market | null): Analysis | null {
+  if (candles.length < STRATEGY.slowEma + 6 || !market) return null;
   const last = candles[candles.length - 1];
-  const recent = candles.slice(-48);
-  const avgV = recent.reduce((sum, item) => sum + item.v, 0) / recent.length;
-  const highs = recent
-    .filter(
-      (item, i, all) =>
-        i > 1 &&
-        i < all.length - 2 &&
-        item.h > all[i - 1].h &&
-        item.h > all[i + 1].h,
-    )
-    .sort((a, b) => b.h - a.h);
-  const lows = recent
-    .filter(
-      (item, i, all) =>
-        i > 1 &&
-        i < all.length - 2 &&
-        item.l < all[i - 1].l &&
-        item.l < all[i + 1].l,
-    )
-    .sort((a, b) => a.l - b.l);
-  const upper = highs[0]?.h ?? Math.max(...recent.map((item) => item.h));
-  const lower = lows[0]?.l ?? Math.min(...recent.map((item) => item.l));
-  const bids = market.orderbook.b.map((item) => [+item[0], +item[1]]);
-  const asks = market.orderbook.a.map((item) => [+item[0], +item[1]]);
+  const interval = isSupportedInterval(market.interval) ? market.interval : "15";
+  const step = INTERVAL_MS[interval];
+  let gaps = 0;
+  for (let index = 1; index < candles.length; index += 1)
+    if (candles[index].t - candles[index - 1].t !== step) gaps += 1;
+  const continuityPassed = gaps / Math.max(1, candles.length - 1) <= STRATEGY.maxGapRatio;
+  const freshnessPassed = Date.now() - (last.t + step) <= step * 2;
+  const recent = candles.slice(-48, -1);
+  const upper = Math.max(...recent.map((item) => item.h));
+  const lower = Math.min(...recent.map((item) => item.l));
+  const bids = market.orderbook.b.map(([price, size]) => [Number(price), Number(size)]).filter((x) => x.every(Number.isFinite));
+  const asks = market.orderbook.a.map(([price, size]) => [Number(price), Number(size)]).filter((x) => x.every(Number.isFinite));
   const bidVolume = bids.reduce((sum, item) => sum + item[1], 0);
   const askVolume = asks.reduce((sum, item) => sum + item[1], 0);
   const imbalance = (bidVolume - askVolume) / (bidVolume + askVolume || 1);
-  const oiNow = +(market.oi[0]?.openInterest || 0);
-  const oiPrevious = +(market.oi[1]?.openInterest || oiNow);
+  const oiNow = Number(market.oi[0]?.openInterest || 0);
+  const oiPrevious = Number(market.oi[1]?.openInterest || oiNow);
   const oiChange = oiPrevious ? (oiNow / oiPrevious - 1) * 100 : 0;
+  const averageVolume = recent.reduce((sum, item) => sum + item.v, 0) / recent.length;
+  const volRatio = last.v / (averageVolume || 1);
   const momentum = (last.c / recent[0].o - 1) * 100;
-  const volRatio = last.v / (avgV || 1);
-  const sweep = last.l < lower * 1.001 && last.c > lower;
-  const knife = sweep && volRatio > 1.35 && imbalance > 0;
-  const momentumLong = momentum > 0.45 && volRatio > 1.2 && oiChange >= 0;
-  const factors = [
-    Math.abs(imbalance) > 0.08,
-    volRatio > 1.15,
-    Math.abs(oiChange) > 0.05,
-    Math.abs(momentum) > 0.25,
-    Math.abs(+market.ticker.fundingRate) < 0.001,
+  const volatility = atr(candles);
+  const detected = detectCandidate(candles);
+  const criticalDataPassed = continuityPassed && freshnessPassed && market.status !== "stale" && market.status !== "error";
+  const candidate = detected ? {
+    ...detected,
+    accepted: detected.accepted && criticalDataPassed,
+    rejectionReasons: criticalDataPassed
+      ? detected.rejectionReasons
+      : [...detected.rejectionReasons, !continuityPassed ? `data: ${gaps} candle gaps` : "data: stale closed candle"],
+  } : null;
+  const diagnostics: PipelineStage[] = [
+    { stage: "data", passed: criticalDataPassed, reason: !continuityPassed ? `${gaps} timestamp gaps` : !freshnessPassed ? "Last closed candle is stale" : market.degraded.length ? `Optional degraded: ${market.degraded.join(", ")}` : market.status },
+    { stage: "closed-candle", passed: true, reason: `Last closed candle ${new Date(last.t).toISOString()}` },
+    ...(candidate?.stages ?? [{ stage: "formation", passed: false, reason: "No supported setup on the latest closed candle" }]),
   ];
-  const score = Math.min(
-    42 + factors.filter(Boolean).length * 9 + (knife || momentumLong ? 8 : 0),
-    92,
-  );
-  const signal = knife
-    ? "CONFIRMED KNIFE LONG"
-    : momentumLong
-      ? "MOMENTUM LONG"
-      : sweep
-        ? "LIQUIDITY SWEEP"
-        : "WAIT FOR CONFIRMATION";
-  const regime =
-    volRatio > 1.25
-      ? "EXPANSION"
-      : volRatio < 0.75
-        ? "CONTRACTION"
-        : "BALANCED";
   return {
-    last,
-    upper,
-    lower,
-    imbalance,
-    oiChange,
-    momentum,
-    volRatio,
-    score,
-    signal,
-    bids,
-    asks,
-    regime,
+    last, upper, lower, imbalance, oiChange, momentum, volRatio,
+    atr: volatility.at(-1) ?? 0,
+    score: candidate?.score ?? 0,
+    signal: candidate?.accepted ? candidate.setup : "WAIT_FOR_CONFIRMATION",
+    bids, asks, regime: candidate?.regime ?? classifyRegime(candles), candidate,
+    diagnostics, candleCount: candles.length, closedThrough: last.t,
   };
 }
 
-export type BacktestResult = {
-  trades: number;
-  wins: number;
-  losses: number;
-  winRate: number;
-  expectancy: number;
-  profitFactor: number;
-};
+export const formatPrice = (value: number) => value.toLocaleString("en-US", {
+  minimumFractionDigits: value < 100 ? 2 : 1,
+  maximumFractionDigits: value < 100 ? 4 : 1,
+});
+export const compact = (value: number) => Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 2 }).format(value);
 
-export function runBacktest(candles: Candle[]): BacktestResult {
-  let trades = 0,
-    wins = 0,
-    losses = 0,
-    totalR = 0,
-    grossWin = 0,
-    grossLoss = 0;
-  for (let i = 30; i < candles.length - 8; i += 1) {
-    const window = candles.slice(i - 30, i);
-    const candle = candles[i];
-    const priorLow = Math.min(...window.map((item) => item.l));
-    const avgVolume =
-      window.reduce((sum, item) => sum + item.v, 0) / window.length;
-    if (
-      !(
-        candle.l <= priorLow * 1.001 &&
-        candle.c > priorLow &&
-        candle.v > avgVolume * 1.15
-      )
-    )
-      continue;
-    const risk = Math.max(candle.c - candle.l, candle.c * 0.001);
-    const target = candle.c + risk * 2;
-    const stop = candle.c - risk;
-    const future = candles.slice(i + 1, i + 9);
-    const targetIndex = future.findIndex((item) => item.h >= target);
-    const stopIndex = future.findIndex((item) => item.l <= stop);
-    trades += 1;
-    if (targetIndex >= 0 && (stopIndex < 0 || targetIndex < stopIndex)) {
-      wins += 1;
-      totalR += 2;
-      grossWin += 2;
-    } else {
-      losses += 1;
-      totalR -= 1;
-      grossLoss += 1;
-    }
-  }
-  return {
-    trades,
-    wins,
-    losses,
-    winRate: trades ? (wins / trades) * 100 : 0,
-    expectancy: trades ? totalR / trades : 0,
-    profitFactor: grossLoss ? grossWin / grossLoss : grossWin,
-  };
-}
-
-export const formatPrice = (value: number) =>
-  value.toLocaleString("en-US", {
-    minimumFractionDigits: value < 100 ? 2 : 1,
-    maximumFractionDigits: value < 100 ? 4 : 1,
-  });
-export const compact = (value: number) =>
-  Intl.NumberFormat("en", {
-    notation: "compact",
-    maximumFractionDigits: 2,
-  }).format(value);
+export type { SupportedInterval };

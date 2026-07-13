@@ -1,53 +1,90 @@
-# Axiom Flow — Bybit Liquidity Terminal MVP
+# Axiom Flow — Bybit Liquidity Terminal
 
-Профессиональный аналитический терминал для публичных данных Bybit USDT Perpetuals. Поддерживает BTC, ETH, SOL, BNB, XRP, DOGE, TON и ADA, интервалы 1m/5m/15m/1h, свечи, стакан, open interest, funding, расчётные зоны ликвидности и rule-based сигналы.
+Аналитический MVP для публичных данных Bybit USDT Perpetuals. Терминал показывает реальные market data, ищет два объяснимых closed-candle setup и проверяет ту же торговую логику на хронологическом backtest. Это исследовательский инструмент, а не торговая рекомендация и не гарантия результата.
 
-## Запуск
+## Быстрый запуск
+
+Требования: Node.js 22+, npm.
 
 ```bash
-npm install
+npm ci
 npm run dev
 ```
 
-Откройте `http://localhost:3000`.
+Откройте `http://localhost:3000`. API-ключ не нужен. Переменных окружения сейчас нет.
 
-Docker:
+Полная проверка: `npm run check`. После `npm run build` standalone production server запускается через `npm start`. Отдельные проверки: `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`.
 
-```bash
-docker compose up --build
-```
+## Архитектура
 
-## Источники и ограничения
+1. `api/market` получает и валидирует публичные Bybit V5 ответы.
+2. `normalizeCandles` сортирует, дедуплицирует и отбрасывает invalid/open candles.
+3. `market.ts` рассчитывает EMA, ATR, режим и единый pipeline кандидата.
+4. `detectCandidate` используется и live-анализом, и `backtest-engine.ts`.
+5. Backtest входит только на open следующей свечи, считает издержки и формирует train/validation/test + walk-forward отчёт.
+6. UI разделяет биржевые значения, расчётные признаки, diagnostics и data health.
 
-- Свечи, стакан, OI, funding и тикер: публичный Bybit V5 API, без API-ключа.
-- Swing/equal levels, liquidity zones, score и сценарии: расчётная rule-based модель, а не биржевые данные и не гарантия результата.
-- Новые сигналы при ошибке/устаревании данных приостанавливаются.
-- Автоторговля намеренно отсутствует. Telegram, долговременная история и расширенный backtest требуют серверного хранилища и вынесены за рамки первого работающего среза.
+Все параметры находятся в `src/lib/strategy-config.ts` и имеют `strategyVersion`/`parameterVersion`.
 
-## Текущий аналитический срез
+## Источники данных
 
-- Scanner показывает загруженный рынок с расчётными режимом, зонами, сигналом и score.
-- Signals хранит дедуплицированную историю сильных сигналов текущей сессии.
-- Backtest проверяет базовый Liquidity Sweep на реальных загруженных свечах: 2R target, 1R stop, горизонт 8 свечей.
-- Неполученные котировки и режимы не подменяются демонстрационными значениями.
-- Live ticker, текущая свеча и стакан обновляются через Bybit public WebSocket.
-- WebSocket автоматически переподключается с backoff, отправляет heartbeat и переводит данные в `stale` после 15 секунд без сообщений.
-- Если REST-снимок недоступен, WebSocket продолжает собирать live-данные; исторические расчёты активируются после накопления свечей.
-- REST-снимок запрашивается с debounce при смене рынка и обновляется раз в 30 секунд; устаревшие клиентские запросы отменяются.
-- REST-вызовы Bybit повторяются до двух раз с backoff. Временный сбой OI или стакана не блокирует свечи и ticker.
-- WebSocket-события содержат идентификатор подписки, поэтому поздние сообщения старой пары не попадают в новый рынок.
-- Delta ticker обновляет только реально присутствующие поля и не затирает последнюю корректную цену значением `undefined`.
-- Аналитический score и сигналы активируются только после накопления минимум 30 валидных свечей.
-- Healthcheck приложения: `GET /api/health`.
+REST Bybit V5: klines; ticker, volume, turnover, funding и OI snapshot; order book; open-interest history с периодом timeframe; long/short account ratio; funding history; recent public trades.
 
-## Historical expectancy engine
+WebSocket: ticker, order book snapshot/delta и текущая kline. Он используется для live-отображения, но подтверждённый setup рассчитывается только по закрытым свечам. Optional-источник может перейти в `degraded`; отсутствие critical klines/ticker блокирует новый сигнал. Фиктивных fallback-данных нет.
 
-- Загружает до 3 000 закрытых свечей Bybit тремя страницами по 1 000.
-- Делит историю хронологически: 70% train и 30% out-of-sample без перемешивания.
-- Использует trend-aligned liquidity reclaim и momentum breakout с фильтрами EMA, ATR и объёма.
-- Входит только по open следующей свечи, чтобы не использовать будущие данные.
-- Учитывает модельные 6 bps комиссии и 2 bps проскальзывания на каждую сторону сделки.
-- Считает expectancy в R, profit factor, net R, win rate, максимальную просадку и средние win/loss.
-- OOS `PASS` требует минимум 20 сделок, expectancy выше +0.05R, profit factor не ниже 1.15 и drawdown не выше 10R.
-- Live-сигнал со score ≥70 остаётся `FILTERED`, пока соответствующая пара и timeframe не получили OOS `PASS`.
-- Комиссия и проскальзывание являются консервативными модельными допущениями, а не обещанием фактической цены исполнения.
+## Стратегии и режимы
+
+- `LIQUIDITY_RECLAIM_LONG`: sweep ниже 30-candle low, возврат и close выше уровня, растущий объём.
+- `MOMENTUM_BREAKOUT_LONG`: close выше 30-candle high с подтверждённым объёмом.
+
+Pipeline проверяет formation, volume, regime, ATR и risk/reward. Режимы: восходящий/нисходящий тренд, range, low/high volatility, volatility expansion и uncertain. Score — объяснимый индекс совпадения правил, **не калиброванная вероятность**.
+
+## Backtest methodology
+
+- Единственный детектор setup для live и history.
+- Сигнал после close; модельный вход — следующий candle open.
+- Stop по signal low и ATR, target 2R, максимум 12 свечей.
+- Если stop и target затронуты одной свечой, первым считается stop.
+- Round trip включает 6 bps fee, 2 bps slippage и 1 bps half-spread на сторону.
+- Funding пока не включён: требуется точное сопоставление funding timestamps с holding interval.
+- Хронологическое разбиение: 60% train, 20% validation, 20% untouched test.
+- Дополнительно выполняются три expanding-window walk-forward fold.
+- Отчёт содержит expectancy, profit factor, net R, drawdown, win/loss и breakdown по setup/regime.
+
+Параметры фиксированы до просмотра untouched test. Отрицательные или недостаточные результаты показываются как `REJECT`/`INSUFFICIENT_SAMPLE`, а не скрываются. Репозиторий не содержит подобранного «лучшего периода».
+
+## Data health и lifecycle
+
+Статусы данных: `loading`, `live`, `stale`, `degraded`, `error`. Diagnostics показывает каждый gate и причину отказа. Confirmed signal сохраняет source candle, entry/stop/target, причины, score и версии стратегии/параметров.
+
+Текущий persistence adapter использует `localStorage` и переживает reload. На каждом свежем REST snapshot lifecycle детерминированно обновляется в `ACTIVE`, `CLOSED`, `INVALIDATED` или `EXPIRED`. Адаптер вынесен за `SignalRepository`, поэтому production DB можно добавить без изменения аналитики. Серверная multi-user история и reconciliation после выключенного клиента остаются следующей обязательной итерацией.
+
+## API и эксплуатация
+
+- `GET /api/health` — liveness.
+- `GET /api/ready` — readiness конфигурации.
+- `GET /api/market?symbol=BTCUSDT&interval=15` — market snapshot + source health.
+- `GET /api/backtest?symbol=BTCUSDT&interval=15` — historical report.
+
+Symbol/timeframe ограничены whitelist. API имеют best-effort in-memory rate limit, request ID, safe errors, timeout и exponential backoff с jitter. Для нескольких serverless instances нужен distributed rate limiter.
+
+Docker: `docker compose up --build`.
+
+Vercel: импортируйте репозиторий как Next.js project; build command `npm run build`. Railway/Docker: используйте Dockerfile и probes `/api/health`, `/api/ready`. Исходящий HTTPS/WSS к `api.bybit.com` и `stream.bybit.com` должен быть разрешён.
+
+## Troubleshooting
+
+- `Market data unavailable`: проверьте доступ к Bybit и региональные/network ограничения; приложение не подменит ошибку demo-ценами.
+- `INSUFFICIENT_SAMPLE`: расширяйте историю; не снижайте quality threshold ради количества сделок.
+- WebSocket `stale/reconnecting`: новые сигналы при stale critical data приостановлены.
+- PowerShell блокирует `npm.ps1`: используйте `npm.cmd run dev`.
+
+## Известные ограничения
+
+- Нет автоторговли и приватных API.
+- Scanner пока анализирует выбранный рынок, а не параллельно все инструменты.
+- Funding cost не включён в PnL.
+- Нет серверной БД и reconciliation фактических outcomes.
+- In-memory rate limit не глобален в serverless.
+- SVG chart не заменяет полнофункциональный charting engine.
+- Историческая устойчивость стратегии не заявляется без достаточного untouched OOS результата.

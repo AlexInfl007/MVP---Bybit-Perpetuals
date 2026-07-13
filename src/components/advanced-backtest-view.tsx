@@ -95,7 +95,7 @@ export function AdvancedBacktestView({
     <section className="feature-view">
       <div className="view-heading">
         <div>
-          <small>WALK-FORWARD VALIDATION</small>
+          <small>OUT-OF-SAMPLE VALIDATION</small>
           <h2>Historical expectancy engine</h2>
           <p>
             {result.symbol} · {result.interval}m ·{" "}
@@ -116,13 +116,14 @@ export function AdvancedBacktestView({
         ))}
       </div>
       <div className="validation-grid">
-        <MetricBlock title="TRAIN · 70%" metrics={result.train} />
-        <MetricBlock title="OUT OF SAMPLE · 30%" metrics={result.outOfSample} />
+        <MetricBlock title="TRAIN · 60%" metrics={result.train} />
+        <MetricBlock title="VALIDATION · 20%" metrics={result.validation} />
+        <MetricBlock title="UNTOUCHED TEST · 20%" metrics={result.outOfSample} />
         <div className="validation-card">
           <small>QUALITY GATE</small>
           <p>
-            PASS requires ≥20 OOS trades, expectancy &gt; +0.05R, profit factor
-            ≥1.15 and drawdown ≤10R.
+            PASS requires positive validation and untouched-test expectancy,
+            profit factor ≥1.10 and at least two positive walk-forward folds.
           </p>
           <b className={result.verdict === "PASS" ? "green" : "red"}>
             {result.verdict === "PASS"
@@ -145,9 +146,7 @@ export function AdvancedBacktestView({
         <div>
           <small>COST MODEL</small>
           <p>
-            {result.assumptions.feeBpsPerSide} bps fee +{" "}
-            {result.assumptions.slippageBpsPerSide} bps slippage per side,
-            deducted from every result.
+            {result.assumptions.feeBpsPerSide} bps fee + {result.assumptions.slippageBpsPerSide} bps slippage + {result.assumptions.spreadBpsPerSide} bps half-spread per side. Funding is not included because matching historical funding to every holding interval is not yet implemented.
           </p>
         </div>
         <div>
@@ -158,6 +157,17 @@ export function AdvancedBacktestView({
             stop/target resolves as stop.
           </p>
         </div>
+      </div>
+      <div className="walk-forward">
+        <small>WALK-FORWARD · EXPANDING WINDOW</small>
+        {result.walkForward.map((fold, index) => (
+          <div className="walk-row" key={fold.testFrom}>
+            <span>FOLD {index + 1}</span>
+            <span>{new Date(fold.testFrom).toLocaleDateString("ru-RU")} — {new Date(fold.testTo).toLocaleDateString("ru-RU")}</span>
+            <b>{fold.test.trades} trades</b>
+            <b className={fold.test.expectancyR > 0 ? "green" : "red"}>{fold.test.expectancyR.toFixed(2)}R</b>
+          </div>
+        ))}
       </div>
       <div className="outcome">
         <span>
