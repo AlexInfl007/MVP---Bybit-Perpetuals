@@ -14,7 +14,8 @@ export function AdvancedBacktestView({
   interval: string;
   onValidated: (result: AdvancedBacktestResult) => void;
 }) {
-  const key = `${symbol}:${interval}`;
+  const [candleTarget, setCandleTarget] = useState(30_000);
+  const key = `${symbol}:${interval}:${candleTarget}`;
   const [state, setState] = useState<{
     key: string;
     result?: AdvancedBacktestResult;
@@ -27,7 +28,7 @@ export function AdvancedBacktestView({
     const load = async () => {
       try {
         const response = await fetch(
-          `/api/backtest?symbol=${symbol}&interval=${interval}`,
+          `/api/backtest?symbol=${symbol}&interval=${interval}&candles=${candleTarget}`,
           { signal: controller.signal },
         );
         const payload = await response.json();
@@ -47,7 +48,7 @@ export function AdvancedBacktestView({
     };
     void load();
     return () => controller.abort();
-  }, [symbol, interval, key, refresh]);
+  }, [symbol, interval, candleTarget, key, refresh]);
   const result = state.key === key ? state.result : undefined,
     error = state.key === key ? state.error : undefined;
   if (!result)
@@ -58,12 +59,19 @@ export function AdvancedBacktestView({
             <small>WALK-FORWARD VALIDATION</small>
             <h2>Historical expectancy engine</h2>
             <p>
-              {symbol} · {interval}m · loading up to 3,000 closed Bybit candles
+              {symbol} · {interval}m · server-side pagination for {candleTarget.toLocaleString()} closed Bybit candles
             </p>
           </div>
-          <button onClick={() => setRefresh((value) => value + 1)}>
-            {error ? "RETRY" : "LOADING…"}
-          </button>
+          <div className="backtest-controls">
+            <select value={candleTarget} onChange={(event) => setCandleTarget(Number(event.target.value))} aria-label="Backtest candle count">
+              <option value={15000}>15,000 candles</option>
+              <option value={30000}>30,000 candles</option>
+              <option value={50000}>50,000 candles</option>
+            </select>
+            <button onClick={() => setRefresh((value) => value + 1)}>
+              {error ? "RETRY" : "LOADING…"}
+            </button>
+          </div>
         </div>
         <div className="empty-state">
           <i>{error ? "!" : "◇"}</i>
@@ -103,9 +111,16 @@ export function AdvancedBacktestView({
             {new Date(result.to).toLocaleDateString("ru-RU")}
           </p>
         </div>
-        <span className={`verdict verdict-${result.verdict.toLowerCase()}`}>
-          {result.verdict.replaceAll("_", " ")}
-        </span>
+        <div className="backtest-controls">
+          <select value={candleTarget} onChange={(event) => setCandleTarget(Number(event.target.value))} aria-label="Backtest candle count">
+            <option value={15000}>15,000 candles</option>
+            <option value={30000}>30,000 candles</option>
+            <option value={50000}>50,000 candles</option>
+          </select>
+          <span className={`verdict verdict-${result.verdict.toLowerCase()}`}>
+            {result.verdict.replaceAll("_", " ")}
+          </span>
+        </div>
       </div>
       <div className="stat-grid stat-grid-extended">
         {cards.map(([label, value]) => (

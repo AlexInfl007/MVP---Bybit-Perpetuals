@@ -31,6 +31,13 @@ export type StreamEvent =
       interval: string;
       candle: RawCandle;
       receivedAt: number;
+    }
+  | {
+      type: "liquidation";
+      symbol: string;
+      interval: string;
+      items: Market["liquidations"];
+      receivedAt: number;
     };
 
 type BookSide = Map<string, string>;
@@ -95,6 +102,7 @@ export function useBybitStream(
               `tickers.${symbol}`,
               `orderbook.50.${symbol}`,
               `kline.${interval}.${symbol}`,
+              `allLiquidation.${symbol}`,
             ],
           }),
         );
@@ -158,6 +166,11 @@ export function useBybitStream(
             asks: sortedAsks,
             receivedAt,
           });
+        } else if (parsed.topic.startsWith("allLiquidation.")) {
+          const items = (parsed.data as Array<Record<string, string | number>> || []).map((item) => ({
+            price: String(item.p ?? "0"), size: String(item.v ?? "0"), side: String(item.S ?? ""), time: String(item.T ?? receivedAt),
+          }));
+          emitEvent({ type: "liquidation", symbol, interval, receivedAt, items });
         } else if (parsed.topic.startsWith("kline.")) {
           const item = (
             parsed.data as Array<Record<string, string | number>>

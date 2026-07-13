@@ -8,11 +8,15 @@ import {
   type SignalRecord,
 } from "@/components/terminal-views";
 import { AdvancedBacktestView } from "@/components/advanced-backtest-view";
+import { MarketChart } from "@/components/market-chart";
+import { MultiTimeframePanel } from "@/components/multi-timeframe-panel";
 import type { AdvancedBacktestResult } from "@/lib/backtest-engine";
+import { detectLiquidityLevels, type LiquidityLevel } from "@/lib/liquidity-analysis";
 import {
   analyze,
   compact,
   formatPrice,
+  normalizeCandles,
   parseCandles,
   type Candle,
   type Market,
@@ -31,6 +35,7 @@ const timeframes = [
   ["5", "5m"],
   ["15", "15m"],
   ["60", "1h"],
+  ["240", "4h"],
 ] as const;
 const symbols = [
   "BTCUSDT",
@@ -45,7 +50,7 @@ const symbols = [
 
 const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v2");
 
-function CandleChart({
+export function LegacyCandleChart({
   candles,
   analysis,
 }: {
@@ -165,6 +170,7 @@ export default function Terminal() {
     [latency, setLatency] = useState(0),
     [tab, setTab] = useState<(typeof tabs)[number]>("Terminal"),
     [signals, setSignals] = useState<SignalRecord[]>(() => signalRepository.load()),
+    [mtfLevels, setMtfLevels] = useState<LiquidityLevel[]>([]),
     [validation, setValidation] = useState<
       Record<string, AdvancedBacktestResult["verdict"]>
     >({});
@@ -303,6 +309,7 @@ export default function Terminal() {
               ratio: [],
               funding: [],
               trades: [],
+              liquidations: [],
               health: {},
             };
       if (event.type === "ticker")
@@ -318,6 +325,13 @@ export default function Terminal() {
           source: "Bybit public WebSocket",
           receivedAt: event.receivedAt,
           orderbook: { b: event.bids, a: event.asks, ts: event.receivedAt },
+        };
+      if (event.type === "liquidation")
+        return {
+          ...base,
+          source: "Bybit public WebSocket",
+          receivedAt: event.receivedAt,
+          liquidations: [...event.items, ...base.liquidations].slice(0, 200),
         };
       const index = base.klines.findIndex(
         (item) => item[0] === event.candle[0],
@@ -347,6 +361,13 @@ export default function Terminal() {
     market?.symbol === symbol && market.interval === interval ? market : null;
   const candles = parseCandles(activeMarket),
     analysis = analyze(candles, activeMarket);
+  const liveCandle = activeMarket
+    ? normalizeCandles(activeMarket.klines, activeMarket.interval, activeMarket.receivedAt, false).candles.at(-1) ?? null
+    : null;
+  const chartLevels = [
+    ...detectLiquidityLevels(candles, interval, activeMarket, 16),
+    ...mtfLevels.filter((level) => level.sourceTimeframe !== interval),
+  ];
   const price = +(activeMarket?.ticker.lastPrice || 0),
     change = +(activeMarket?.ticker.price24hPcnt || 0) * 100;
   const validationVerdict = validation[`${symbol}:${interval}`];
@@ -434,10 +455,15 @@ export default function Terminal() {
             </div>
             {loading && !activeMarket ? (
               <div className="chart-loading">Подключение к Bybit…</div>
-            ) : analysis ? (
-              <CandleChart
-                candles={candles}
+            ) : activeMarket ? (
+              <MarketChart
+                symbol={symbol}
+                interval={interval as SupportedInterval}
+                livePrice={price}
+                fundingRate={Number(activeMarket?.ticker.fundingRate || 0)}
                 analysis={analysis}
+                liveCandle={liveCandle}
+                levels={chartLevels}
               />
             ) : (
               <div className="chart-loading">
@@ -447,9 +473,10 @@ export default function Terminal() {
               </div>
             )}
             <div className="chartfoot">
-              <span>CALCULATED LIQUIDITY ZONES</span>
-              <span>Live candles · {interval}m</span>
+              <span>ESTIMATED LIQUIDITY HYPOTHESES · NOT GUARANTEED ORDERS</span>
+              <span>Closed-candle analysis · {interval}m</span>
             </div>
+            <MultiTimeframePanel symbol={symbol} interval={interval} onLevels={setMtfLevels} />
             <div className="analysis">
               <div className="score">
                 <div

@@ -4,6 +4,10 @@ import { atr, detectCandidate, ema, normalizeCandles, type Candle, type RawCandl
 import { calculateMetrics, resolveTrade, runAdvancedBacktest, type BacktestTrade } from "../src/lib/backtest-engine.ts";
 import { requireCandleList, requireList } from "../src/lib/bybit-client.ts";
 import { reconcileSignals, type StoredSignal } from "../src/lib/signal-store.ts";
+import { resolveHistoryLimit } from "../src/lib/historical-data.ts";
+import { detectLiquidityLevels } from "../src/lib/liquidity-analysis.ts";
+import { buildMultiTimeframeAnalysis } from "../src/lib/multi-timeframe.ts";
+import { DATA_WINDOWS } from "../src/lib/strategy-config.ts";
 
 const step = 900_000;
 const raw = (t: number, o: number, h: number, l: number, c: number, v = 10): RawCandle =>
@@ -89,4 +93,41 @@ test("backtest exposes immutable 60/20/20 partitions and walk-forward folds", ()
   assert.equal(result.walkForward.length, 3);
   for (const trade of [...result.train.tradeLog, ...result.validation.tradeLog, ...result.outOfSample.tradeLog])
     assert.ok(trade.entryTime > trade.signalTime);
+});
+
+test("history purposes enforce separate configurable client and backtest bounds", () => {
+  assert.equal(resolveHistoryLimit("visible", 50_000), DATA_WINDOWS.visiblePage);
+  assert.equal(resolveHistoryLimit("live-local"), DATA_WINDOWS.liveLocal);
+  assert.equal(resolveHistoryLimit("live-medium"), DATA_WINDOWS.liveMedium);
+  assert.equal(resolveHistoryLimit("live-macro"), DATA_WINDOWS.liveMacro);
+  assert.equal(resolveHistoryLimit("backtest"), 30_000);
+  assert.equal(resolveHistoryLimit("backtest", 99_000), 50_000);
+});
+
+test("liquidity hypotheses expose provenance, age, interaction state and reasons", () => {
+  const candles = baseCandles(120);
+  candles[80] = { ...candles[80], h: 110, c: 104, v: 500 };
+  candles[84] = { ...candles[84], h: 110.02, c: 104.2, v: 500 };
+  const levels = detectLiquidityLevels(candles, "15", null, 20);
+  assert.ok(levels.length > 0);
+  const level = levels[0];
+  assert.equal(level.sourceTimeframe, "15");
+  assert.ok(level.timestamp >= 0 && level.ageCandles >= 0 && level.ageMs >= 0);
+  assert.ok(["active", "tested", "weakened", "invalidated", "consumed"].includes(level.status));
+  assert.ok(level.reasons.length >= 2);
+  assert.match(level.hypothesis, /liquidity/);
+});
+
+test("multi-timeframe analysis returns honest no valid setup instead of unbounded search", () => {
+  const datasets = new Map([
+    ["240" as const, baseCandles(100)],
+    ["60" as const, baseCandles(100)],
+    ["15" as const, baseCandles(100)],
+    ["5" as const, baseCandles(100)],
+  ]);
+  const result = buildMultiTimeframeAnalysis("15", datasets);
+  assert.equal(result.allowed, false);
+  assert.equal(result.verdict, "no valid setup");
+  assert.ok(result.reasons.some((reason) => reason.includes("closed candles")));
+  assert.deepEqual(result.summaries.map((item) => item.timeframe), ["240", "60", "15", "5"]);
 });

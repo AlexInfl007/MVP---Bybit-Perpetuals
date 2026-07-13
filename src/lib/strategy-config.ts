@@ -9,7 +9,7 @@ export const SUPPORTED_SYMBOLS = [
   "ADAUSDT",
 ] as const;
 
-export const SUPPORTED_INTERVALS = ["1", "5", "15", "60"] as const;
+export const SUPPORTED_INTERVALS = ["1", "5", "15", "60", "240"] as const;
 
 export type SupportedSymbol = (typeof SUPPORTED_SYMBOLS)[number];
 export type SupportedInterval = (typeof SUPPORTED_INTERVALS)[number];
@@ -19,6 +19,7 @@ export const INTERVAL_MS: Record<SupportedInterval, number> = {
   "5": 300_000,
   "15": 900_000,
   "60": 3_600_000,
+  "240": 14_400_000,
 };
 
 export const OI_INTERVAL: Record<SupportedInterval, string> = {
@@ -26,6 +27,7 @@ export const OI_INTERVAL: Record<SupportedInterval, string> = {
   "5": "5min",
   "15": "15min",
   "60": "1h",
+  "240": "4h",
 };
 
 export const RATIO_PERIOD: Record<SupportedInterval, string> = {
@@ -33,6 +35,35 @@ export const RATIO_PERIOD: Record<SupportedInterval, string> = {
   "5": "5min",
   "15": "15min",
   "60": "1h",
+  "240": "4h",
+};
+
+export const DATA_WINDOWS = {
+  visibleInitial: 900,
+  visiblePage: 1_000,
+  visibleClientMax: 5_000,
+  liveLocal: 500,
+  liveMedium: 2_000,
+  liveMacro: 7_500,
+  backtestDefault: 30_000,
+  backtestMin: 15_000,
+  backtestMax: 50_000,
+  bybitPageSize: 1_000,
+  historyConcurrency: 4,
+} as const;
+
+export type TimeframePlan = {
+  context: readonly SupportedInterval[];
+  setup: SupportedInterval;
+  confirmation: SupportedInterval;
+};
+
+export const TIMEFRAME_PLANS: Record<SupportedInterval, TimeframePlan> = {
+  "1": { context: ["15", "5"], setup: "1", confirmation: "1" },
+  "5": { context: ["60", "15"], setup: "5", confirmation: "1" },
+  "15": { context: ["240", "60"], setup: "15", confirmation: "5" },
+  "60": { context: ["240"], setup: "60", confirmation: "15" },
+  "240": { context: ["240"], setup: "240", confirmation: "60" },
 };
 
 export const STRATEGY = {

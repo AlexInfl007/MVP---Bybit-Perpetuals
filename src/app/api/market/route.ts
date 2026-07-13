@@ -18,7 +18,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Unsupported symbol or interval", requestId }, { status: 400 });
   try {
     const results = await Promise.allSettled([
-      fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=200`),
+      fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=500`),
       fetchBybit(`orderbook?category=linear&symbol=${symbol}&limit=50`),
       fetchBybit(`tickers?category=linear&symbol=${symbol}`),
       fetchBybit(`open-interest?category=linear&symbol=${symbol}&intervalTime=${OI_INTERVAL[interval]}&limit=3`),
@@ -44,6 +44,7 @@ export async function GET(request: NextRequest) {
       status: degraded.length ? "degraded" : "live", degraded, klines,
       orderbook: bookValid ? { b: bookResult!.b, a: bookResult!.a, ts: Number(bookResult!.ts || receivedAt) } : { b: [], a: [], ts: receivedAt },
       ticker: tickers[0], oi, ratio, funding, trades,
+      liquidations: [],
       health: {
         klines: health(true, receivedAt), ticker: health(true, receivedAt),
         orderbook: health(bookValid, receivedAt, bookValid ? undefined : "Unavailable"),

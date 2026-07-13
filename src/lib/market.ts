@@ -38,6 +38,7 @@ export type Market = {
   ratio: { buyRatio: string; sellRatio: string; timestamp: string }[];
   funding: { fundingRate: string; fundingRateTimestamp: string }[];
   trades: { execId: string; price: string; size: string; side: string; time: string }[];
+  liquidations: { price: string; size: string; side: string; time: string }[];
   health: Record<string, SourceHealth>;
 };
 

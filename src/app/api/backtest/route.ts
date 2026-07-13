@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { rawToCandles, runAdvancedBacktest } from "@/lib/backtest-engine";
-import { fetchBybit, requireCandleList, safeMessage } from "@/lib/bybit-client";
+import { safeMessage } from "@/lib/bybit-client";
+import { fetchHistoricalCandles } from "@/lib/historical-data";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
-import { INTERVAL_MS, isSupportedInterval, isSupportedSymbol } from "@/lib/strategy-config";
-import type { RawCandle } from "@/lib/market";
+import { DATA_WINDOWS, isSupportedInterval, isSupportedSymbol } from "@/lib/strategy-config";
 
 export const maxDuration = 60;
 
@@ -13,22 +13,20 @@ export async function GET(request: NextRequest) {
   const requestId = crypto.randomUUID();
   const symbol = (request.nextUrl.searchParams.get("symbol") || "BTCUSDT").toUpperCase();
   const interval = request.nextUrl.searchParams.get("interval") || "15";
+  const requested = Number(request.nextUrl.searchParams.get("candles") || DATA_WINDOWS.backtestDefault);
   if (!isSupportedSymbol(symbol) || !isSupportedInterval(interval))
     return NextResponse.json({ error: "Unsupported symbol or interval", requestId }, { status: 400 });
   const startedAt = Date.now();
-  const rows = new Map<string, RawCandle>();
   try {
-    let end = Math.floor(Date.now() / INTERVAL_MS[interval]) * INTERVAL_MS[interval] - 1;
-    for (let index = 0; index < 4; index += 1) {
-      const result = await fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&end=${end}&limit=1000`);
-      const batch = requireCandleList(result) as RawCandle[];
-      if (!batch.length) break;
-      for (const row of batch) rows.set(row[0], row);
-      end = Math.min(...batch.map((row) => Number(row[0]))) - 1;
-    }
-    const candles = rawToCandles([...rows.values()], interval);
+    const history = await fetchHistoricalCandles({ symbol, interval, purpose: "backtest", requested });
+    const candles = rawToCandles(history.candles.map((item) => [
+      String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
+    ]), interval);
     if (candles.length < 500) throw new Error(`Insufficient history: ${candles.length} candles`);
-    return NextResponse.json(runAdvancedBacktest(symbol, interval, candles), {
+    return NextResponse.json({ ...runAdvancedBacktest(symbol, interval, candles), history: {
+      requested: history.requested, loaded: candles.length, pages: history.pages,
+      oldestTimestamp: history.oldestTimestamp, newestTimestamp: history.newestTimestamp,
+    } }, {
       headers: { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=60", "Server-Timing": `history;dur=${Date.now() - startedAt}`, "X-Request-Id": requestId },
     });
   } catch (error) {

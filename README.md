@@ -70,6 +70,15 @@ Symbol/timeframe ограничены whitelist. API имеют best-effort in-m
 
 Docker: `docker compose up --build`.
 
+## History, MTF and chart architecture
+
+- `GET /api/history` serves a bounded visible page (900 initially, 1,000 per lazy page); the browser buffer is capped at 5,000 candles.
+- `GET /api/analysis` calculates closed-candle multi-timeframe context on the server. Default windows are 500 local, 2,000 medium and 7,500 macro candles.
+- `GET /api/backtest?...&candles=15000|30000|50000` paginates Bybit in 1,000-candle pages and returns metrics instead of the full candle set.
+- Timeframe plans are explicit in `TIMEFRAME_PLANS`: 15m uses 4h/1h context and 5m confirmation; 5m uses 1h/15m context and 1m confirmation.
+- Liquidity outputs are hypotheses. Every level includes provenance, timestamp, age, touches, sweeps, distance, relevance, lifecycle status and explanatory reasons.
+- Lightweight Charts provides wheel zoom, drag pan, price-scale drag, mobile pinch, crosshair, OHLCV, live price, countdown, fullscreen and lazy left-edge loading. Viewport and layer preferences are not reset by price updates.
+
 Vercel: импортируйте репозиторий как Next.js project; build command `npm run build`. Railway/Docker: используйте Dockerfile и probes `/api/health`, `/api/ready`. Исходящий HTTPS/WSS к `api.bybit.com` и `stream.bybit.com` должен быть разрешён.
 
 ## Troubleshooting
