@@ -57,7 +57,11 @@ export type SetupId =
   | "LIQUIDITY_RECLAIM_LONG"
   | "LIQUIDITY_RECLAIM_SHORT"
   | "MOMENTUM_BREAKOUT_LONG"
-  | "MOMENTUM_BREAKDOWN_SHORT";
+  | "MOMENTUM_BREAKDOWN_SHORT"
+  | "BREAKOUT_RETEST_LONG"
+  | "BREAKOUT_RETEST_SHORT"
+  | "TREND_PULLBACK_LONG"
+  | "TREND_PULLBACK_SHORT";
 export type TradeDirection = "LONG" | "SHORT";
 export type PipelineStage = { stage: string; passed: boolean; reason: string };
 export type Candidate = {
@@ -212,18 +216,39 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1): 
   const averageVolume = history.reduce((sum, item) => sum + item.v, 0) / history.length;
   const volumeRatio = signal.v / (averageVolume || 1);
   const atrPercent = (currentAtr / signal.c) * 100;
+  const regime = classifyRegime(candles, index);
   const reclaimLong = signal.l < priorLow && signal.c > priorLow && signal.c > signal.o && volumeRatio >= STRATEGY.minVolumeRatio;
   const reclaimShort = signal.h > priorHigh && signal.c < priorHigh && signal.c < signal.o && volumeRatio >= STRATEGY.minVolumeRatio;
   const breakoutLong = signal.c > priorHigh && signal.c > signal.o && volumeRatio >= STRATEGY.breakoutVolumeRatio;
   const breakdownShort = signal.c < priorLow && signal.c < signal.o && volumeRatio >= STRATEGY.breakoutVolumeRatio;
-  if (!reclaimLong && !reclaimShort && !breakoutLong && !breakdownShort) return null;
-  const setup: SetupId = reclaimLong ? "LIQUIDITY_RECLAIM_LONG" : reclaimShort ? "LIQUIDITY_RECLAIM_SHORT" : breakoutLong ? "MOMENTUM_BREAKOUT_LONG" : "MOMENTUM_BREAKDOWN_SHORT";
+  const recentBreakouts = Array.from({ length: Math.min(6, index - STRATEGY.historyWindow) }, (_, offset) => index - 1 - offset).map((breakoutIndex) => {
+    const reference = candles.slice(breakoutIndex - STRATEGY.historyWindow, breakoutIndex);
+    const referenceHigh = Math.max(...reference.map((item) => item.h));
+    const referenceLow = Math.min(...reference.map((item) => item.l));
+    return { breakoutIndex, candle: candles[breakoutIndex], referenceHigh, referenceLow };
+  });
+  const priorBullBreakout = recentBreakouts.find((item) => item.candle.c > item.referenceHigh && item.candle.c > item.candle.o);
+  const priorBearBreakout = recentBreakouts.find((item) => item.candle.c < item.referenceLow && item.candle.c < item.candle.o);
+  const breakoutRetestLong = Boolean(priorBullBreakout && signal.l <= priorBullBreakout.referenceHigh + currentAtr * 0.25 && signal.c > priorBullBreakout.referenceHigh && signal.c > signal.o && volumeRatio >= STRATEGY.retestVolumeRatio);
+  const breakoutRetestShort = Boolean(priorBearBreakout && signal.h >= priorBearBreakout.referenceLow - currentAtr * 0.25 && signal.c < priorBearBreakout.referenceLow && signal.c < signal.o && volumeRatio >= STRATEGY.retestVolumeRatio);
+  const pullbackLong = regime === "TREND_UP" && signal.l <= fast[index] + currentAtr * STRATEGY.pullbackAtrTolerance && signal.c > fast[index] && signal.c > signal.o && volumeRatio >= STRATEGY.pullbackVolumeRatio;
+  const pullbackShort = regime === "TREND_DOWN" && signal.h >= fast[index] - currentAtr * STRATEGY.pullbackAtrTolerance && signal.c < fast[index] && signal.c < signal.o && volumeRatio >= STRATEGY.pullbackVolumeRatio;
+  if (!reclaimLong && !reclaimShort && !breakoutLong && !breakdownShort && !breakoutRetestLong && !breakoutRetestShort && !pullbackLong && !pullbackShort) return null;
+  const setup: SetupId = reclaimLong ? "LIQUIDITY_RECLAIM_LONG"
+    : reclaimShort ? "LIQUIDITY_RECLAIM_SHORT"
+      : breakoutLong ? "MOMENTUM_BREAKOUT_LONG"
+        : breakdownShort ? "MOMENTUM_BREAKDOWN_SHORT"
+          : breakoutRetestLong ? "BREAKOUT_RETEST_LONG"
+            : breakoutRetestShort ? "BREAKOUT_RETEST_SHORT"
+              : pullbackLong ? "TREND_PULLBACK_LONG"
+                : "TREND_PULLBACK_SHORT";
   const direction: TradeDirection = setup.endsWith("LONG") ? "LONG" : "SHORT";
-  const regime = classifyRegime(candles, index);
   const trendAligned = direction === "LONG"
     ? fast[index] > slow[index] && slow[index] > slow[index - 5]
     : fast[index] < slow[index] && slow[index] < slow[index - 5];
   const reclaim = reclaimLong || reclaimShort;
+  const retest = breakoutRetestLong || breakoutRetestShort;
+  const pullback = pullbackLong || pullbackShort;
   const regimeAllowed = direction === "LONG"
     ? regime === "TREND_UP" || regime === "VOLATILITY_EXPANSION" || (reclaim && regime === "RANGE")
     : regime === "TREND_DOWN" || regime === "VOLATILITY_EXPANSION" || (reclaim && regime === "RANGE");
@@ -239,8 +264,10 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1): 
   const stages: PipelineStage[] = [
     { stage: "formation", passed: true, reason: reclaim
       ? `Sweep and reclaim of the prior ${direction === "LONG" ? "low" : "high"}`
-      : `Close ${direction === "LONG" ? "above prior high" : "below prior low"} with volume` },
-    { stage: "volume", passed: volumeRatio >= (reclaim ? STRATEGY.minVolumeRatio : STRATEGY.breakoutVolumeRatio), reason: `Volume ${volumeRatio.toFixed(2)}×` },
+      : retest ? `${direction === "LONG" ? "Bullish" : "Bearish"} breakout followed by a closed retest of the broken level`
+        : pullback ? `Trend-aligned pullback into the fast EMA/ATR reaction area`
+          : `Close ${direction === "LONG" ? "above prior high" : "below prior low"} with volume` },
+    { stage: "volume", passed: volumeRatio >= (reclaim ? STRATEGY.minVolumeRatio : retest ? STRATEGY.retestVolumeRatio : pullback ? STRATEGY.pullbackVolumeRatio : STRATEGY.breakoutVolumeRatio), reason: `Volume ${volumeRatio.toFixed(2)}×` },
     { stage: "regime", passed: regimeAllowed, reason: `${regime}${trendAligned ? " · trend aligned" : ""}` },
     { stage: "volatility", passed: volatilityAllowed, reason: `ATR ${atrPercent.toFixed(2)}%` },
     { stage: "risk", passed: riskAllowed, reason: risk > 0 ? `Risk ${(risk / entry * 100).toFixed(2)}% · ${riskReward.toFixed(1)}R` : "Invalid stop distance" },

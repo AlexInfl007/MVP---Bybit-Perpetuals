@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   CandlestickSeries,
   ColorType,
@@ -19,8 +19,9 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import type { Analysis, Candle } from "@/lib/market";
+import type { Analysis, Candle, Market } from "@/lib/market";
 import { formatPrice, compact } from "@/lib/market";
+import { buildCandleDecisionSnapshot } from "@/lib/candle-decision";
 import type { LiquidityLevel } from "@/lib/liquidity-analysis";
 import { DATA_WINDOWS, INTERVAL_MS, type SupportedInterval } from "@/lib/strategy-config";
 
@@ -49,6 +50,7 @@ type MarketChartProps = {
   analysis: Analysis | null;
   liveCandle: Candle | null;
   levels: LiquidityLevel[];
+  market: Market;
 };
 
 const chartCandle = (item: Candle): CandlestickData<Time> => ({
@@ -61,7 +63,7 @@ const volumeBar = (item: Candle): HistogramData<Time> => ({
   color: item.c >= item.o ? "rgba(19,217,155,.35)" : "rgba(244,91,119,.35)",
 });
 
-export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels }: MarketChartProps) {
+export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market }: MarketChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -79,7 +81,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [tooltip, setTooltip] = useState("");
-  const [inspectedCandle, setInspectedCandle] = useState<Candle | null>(null);
+  const [inspectedTimestamp, setInspectedTimestamp] = useState<number | null>(null);
   const [autoScale, setAutoScale] = useState(true);
   const [countdown, setCountdown] = useState("");
   const [layers, setLayers] = useState<Record<LayerKey, boolean>>(() => {
@@ -90,6 +92,11 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     } catch { return defaultLayers; }
   });
   const loading = historyKey !== `${symbol}:${interval}`;
+  const inspected = useMemo(() => {
+    if (inspectedTimestamp === null) return null;
+    const index = candles.findIndex((candle) => candle.t === inspectedTimestamp);
+    return buildCandleDecisionSnapshot(candles, index, interval, market);
+  }, [candles, inspectedTimestamp, interval, market]);
 
   const fetchPage = useCallback(async (end?: number, signal?: AbortSignal) => {
     const query = new URLSearchParams({ symbol, interval, count: String(end ? DATA_WINDOWS.visiblePage : DATA_WINDOWS.visibleInitial) });
@@ -184,7 +191,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     const clickHandler = (param: MouseEventParams<Time>) => {
       if (!param.time) return;
       const timestamp = Number(param.time) * 1_000;
-      setInspectedCandle(candlesRef.current.find((candle) => candle.t === timestamp) ?? null);
+      setInspectedTimestamp(candlesRef.current.some((candle) => candle.t === timestamp) ? timestamp : null);
     };
     chart.subscribeClick(clickHandler);
     return () => {
@@ -315,13 +322,18 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         {layers.structure && analysis && <span>Structure {analysis.regime}</span>}
       </div>
       {tooltip && <div className="ohlcv-tooltip">{tooltip}</div>}
-      {inspectedCandle && <div className="candle-inspector" aria-label="Candle inspector">
-        <div><small>CANDLE INSPECTOR · CLOSED DATA</small><button onClick={() => setInspectedCandle(null)} aria-label="Close candle inspector">×</button></div>
-        <b>{new Date(inspectedCandle.t).toLocaleString("ru-RU")} · {interval}m</b>
-        <p>O {formatPrice(inspectedCandle.o)} · H {formatPrice(inspectedCandle.h)} · L {formatPrice(inspectedCandle.l)} · C {formatPrice(inspectedCandle.c)} · V {compact(inspectedCandle.v)}</p>
-        <p>Regime: {analysis?.regime ?? "unavailable"} · Signal: {analysis?.last.t === inspectedCandle.t ? analysis.signal : "no immutable signal record for this candle"}</p>
-        <p>Nearest estimated liquidity: {levels.length ? levels.slice().sort((a, b) => Math.abs(a.price - inspectedCandle.c) - Math.abs(b.price - inspectedCandle.c)).slice(0, 2).map((level) => `${level.sourceTimeframe}m ${formatPrice(level.price)} (${level.status})`).join(" · ") : "unavailable"}</p>
-        <p>Historical OI/funding/liquidations: not joined to this candle in the current dataset; current values are never presented as historical.</p>
+      {inspected && <div className="candle-inspector" aria-label="Candle inspector">
+        <div><small>CANDLE DECISION SNAPSHOT · NO FUTURE DATA</small><button onClick={() => setInspectedTimestamp(null)} aria-label="Close candle inspector">×</button></div>
+        <b>{new Date(inspected.timestamp).toLocaleString("ru-RU")} · {interval}m · {inspected.regime}</b>
+        <p>O {formatPrice(inspected.candle.o)} · H {formatPrice(inspected.candle.h)} · L {formatPrice(inspected.candle.l)} · C {formatPrice(inspected.candle.c)} · V {compact(inspected.candle.v)}</p>
+        <p>Relative volume {inspected.relativeVolume.toFixed(2)}x · ATR {formatPrice(inspected.atr)} ({inspected.atrPercent.toFixed(2)}%)</p>
+        <div className="inspector-evidence">
+          {[inspected.external.openInterest, inspected.external.funding, inspected.external.orderFlow].map((evidence) => <span key={evidence.source} className={evidence.status === "available" ? "gate-pass" : "gate-fail"} title={evidence.explanation}>{evidence.source}: {evidence.value ?? "UNAVAILABLE"}</span>)}
+        </div>
+        <p>Structure: {inspected.structureEvents.slice(-3).map((event) => `${event.type} @ ${formatPrice(event.price)}`).join(" · ") || "no confirmed event"}</p>
+        <p>Nearest estimated liquidity: {inspected.nearestLiquidity.slice(0, 2).map((level) => `${level.label} ${formatPrice(level.price)} (${level.status})`).join(" · ") || "unavailable"}</p>
+        <div className="inspector-gates">{inspected.strategyConditions.map((gate) => <span key={gate.stage} className={gate.passed ? "gate-pass" : "gate-fail"}>{gate.passed ? "PASS" : "FAIL"} · {gate.stage}: {gate.reason}</span>)}</div>
+        <p>{inspected.interpretation.join(" · ")}</p>
       </div>}
       {(loading || loadingOlder) && <div className="history-loader">{loading ? "Loading visible history…" : "Loading older candles…"}</div>}
       {historyError && <div className="chart-error">{historyError}</div>}

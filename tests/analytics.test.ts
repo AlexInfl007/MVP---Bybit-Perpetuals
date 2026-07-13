@@ -9,7 +9,9 @@ import { detectLiquidityLevels } from "../src/lib/liquidity-analysis.ts";
 import { buildMultiTimeframeAnalysis } from "../src/lib/multi-timeframe.ts";
 import { DATA_WINDOWS } from "../src/lib/strategy-config.ts";
 import { evaluateProfitability } from "../src/lib/strategy-validation.ts";
-import { detectMarketStructure } from "../src/lib/market-explanation.ts";
+import { detectMarketStructure, explainMarket } from "../src/lib/market-explanation.ts";
+import { buildCandleDecisionSnapshot } from "../src/lib/candle-decision.ts";
+import type { Market } from "../src/lib/market.ts";
 
 const step = 900_000;
 const raw = (t: number, o: number, h: number, l: number, c: number, v = 10): RawCandle =>
@@ -20,6 +22,34 @@ function baseCandles(count = 90): Candle[] {
     const o = 100 + index * 0.05;
     return { t: index * step, o, h: o + 0.14, l: o - 0.1, c: o + 0.06, v: 100 };
   });
+}
+
+function downCandles(count = 90): Candle[] {
+  return Array.from({ length: count }, (_, index) => {
+    const o = 110 - index * 0.05;
+    return { t: index * step, o, h: o + 0.1, l: o - 0.14, c: o - 0.06, v: 100 };
+  });
+}
+
+function testMarket(candles: Candle[]): Market {
+  const last = candles.at(-1)!;
+  return {
+    source: "test",
+    receivedAt: last.t + step,
+    symbol: "BTCUSDT",
+    interval: "15",
+    status: "live",
+    degraded: [],
+    klines: candles.map((item) => raw(item.t, item.o, item.h, item.l, item.c, item.v)),
+    orderbook: { b: [[String(last.c - 0.1), "10"]], a: [[String(last.c + 0.1), "10"]], ts: last.t },
+    ticker: { lastPrice: String(last.c), price24hPcnt: "0", turnover24h: "1000000", fundingRate: "0.0001", nextFundingTime: String(last.t + step), openInterest: "1000" },
+    oi: [{ openInterest: "1000", timestamp: String(last.t) }, { openInterest: "995", timestamp: String(last.t - step) }],
+    ratio: [],
+    funding: [{ fundingRate: "0.0001", fundingRateTimestamp: String(last.t) }],
+    trades: [{ execId: "1", price: String(last.c), size: "2", side: "Buy", time: String(last.t) }],
+    liquidations: [],
+    health: {},
+  };
 }
 
 test("normalization sorts, deduplicates, rejects invalid OHLC and removes the open candle", () => {
@@ -60,6 +90,16 @@ test("EMA and ATR produce known numeric values", () => {
     { t: 1, o: 9, h: 12, l: 9, c: 11, v: 1 },
   ];
   assert.deepEqual(atr(candles, 3).map((value) => Number(value.toFixed(4))), [2, 2.5]);
+});
+
+test("explainable score components contribute on the public 0-100 scale", () => {
+  const candles = baseCandles(120);
+  const explanation = explainMarket({ candles, market: testMarket(candles), levels: [] });
+  assert.ok(explanation);
+  const total = explanation.scoreComponents.reduce((sum, item) => sum + item.contribution, 0);
+  const expected = explanation.scoreComponents.reduce((sum, item) => sum + item.score * item.weight, 0);
+  assert.ok(total > 10 && total <= 100);
+  assert.ok(Math.abs(total - expected) < 1e-9);
 });
 
 test("liquidity reclaim and momentum breakout detectors use only data through the signal index", () => {
@@ -172,7 +212,14 @@ test("profitability filter blocks weak evidence and admits only robust independe
     walkForward: [0, 1, 2].map((index) => ({ trainFrom: index, trainTo: index + 1, testFrom: index + 1, testTo: index + 2, train: metrics, test: metrics })),
     robustness: { ...calculateRobustness(trades), sensitivity: Array.from({ length: 5 }, (_, index) => ({ scenario: `scenario-${index}`, trades: 40, expectancyR: 0.5, profitFactor: 2, maxDrawdownR: 3 })) },
   };
-  const decision = evaluateProfitability(robust, 2);
+  const withoutPeers = evaluateProfitability(robust, 2);
+  assert.equal(withoutPeers.liveAllowed, false);
+  assert.ok(withoutPeers.gates.some((gate) => gate.gate === "cross-symbol-coverage" && !gate.passed));
+  const peers = [
+    { ...robust, symbol: "ETHUSDT", interval: "5" },
+    { ...robust, symbol: "SOLUSDT", interval: "15" },
+  ];
+  const decision = evaluateProfitability(robust, 2, peers);
   assert.equal(decision.status, "WALK_FORWARD_PASSED");
   assert.equal(decision.liveAllowed, true);
   assert.ok(decision.gates.every((gate) => gate.passed));
@@ -184,4 +231,70 @@ test("market structure emits timestamped explainable movement states", () => {
   assert.ok(events.some((event) => event.type === "IMPULSE"));
   assert.ok(events.every((event) => event.timestamp <= candles.at(-1)!.t));
   assert.ok(events.every((event) => event.explanation.length > 10));
+});
+
+test("candle decision snapshot is point-in-time and cannot see edited future candles", () => {
+  const candles = baseCandles(120);
+  const before = buildCandleDecisionSnapshot(candles, 80, "15");
+  assert.ok(before);
+  for (let index = 81; index < candles.length; index += 1)
+    candles[index] = { ...candles[index], o: 5_000, h: 6_000, l: 4_000, c: 5_500, v: 1_000_000 };
+  const after = buildCandleDecisionSnapshot(candles, 80, "15");
+  assert.deepEqual(after, before);
+  assert.equal(before!.relativeVolume, 1);
+  assert.equal(before!.external.openInterest.status, "unavailable");
+  assert.ok(before!.strategyConditions.some((gate) => gate.stage === "formation"));
+});
+
+test("candle decision snapshot exposes only timestamp-aligned derivative evidence", () => {
+  const candles = baseCandles(90);
+  const selected = candles[80];
+  const market: Market = {
+    source: "test", receivedAt: selected.t + step, symbol: "BTCUSDT", interval: "15", status: "live", degraded: [], klines: [],
+    orderbook: { b: [], a: [], ts: selected.t + step },
+    ticker: { lastPrice: String(selected.c), price24hPcnt: "0", turnover24h: "0", fundingRate: "0.0001", nextFundingTime: "0", openInterest: "101" },
+    oi: [
+      { openInterest: "101", timestamp: String(selected.t + step - 1) },
+      { openInterest: "100", timestamp: String(selected.t + 1) },
+    ],
+    ratio: [], funding: [{ fundingRate: "0.0001", fundingRateTimestamp: String(selected.t) }],
+    trades: [
+      { execId: "b", price: String(selected.c), size: "3", side: "Buy", time: String(selected.t + 10) },
+      { execId: "s", price: String(selected.c), size: "1", side: "Sell", time: String(selected.t + 20) },
+    ],
+    liquidations: [], health: {},
+  };
+  const snapshot = buildCandleDecisionSnapshot(candles, 80, "15", market)!;
+  assert.equal(snapshot.external.openInterest.status, "available");
+  assert.equal(snapshot.external.openInterest.value, "1.000%");
+  assert.equal(snapshot.external.funding.value, "0.0100%");
+  assert.equal(snapshot.external.orderFlow.value, "50.0%");
+});
+
+test("breakout retest setups are detected symmetrically after a prior closed break", () => {
+  const long = baseCandles();
+  const index = 75;
+  const priorHigh = Math.max(...long.slice(index - 31, index - 1).map((item) => item.h));
+  long[index - 1] = { ...long[index - 1], o: priorHigh - 0.03, l: priorHigh - 0.08, h: priorHigh + 0.25, c: priorHigh + 0.2, v: 180 };
+  long[index] = { ...long[index], o: priorHigh + 0.01, l: priorHigh - 0.03, h: priorHigh + 0.13, c: priorHigh + 0.09, v: 100 };
+  assert.equal(detectCandidate(long, index)?.setup, "BREAKOUT_RETEST_LONG");
+
+  const short = downCandles();
+  const priorLow = Math.min(...short.slice(index - 31, index - 1).map((item) => item.l));
+  short[index - 1] = { ...short[index - 1], o: priorLow + 0.03, h: priorLow + 0.08, l: priorLow - 0.25, c: priorLow - 0.2, v: 180 };
+  short[index] = { ...short[index], o: priorLow - 0.01, h: priorLow + 0.03, l: priorLow - 0.13, c: priorLow - 0.09, v: 100 };
+  assert.equal(detectCandidate(short, index)?.setup, "BREAKOUT_RETEST_SHORT");
+});
+
+test("trend pullback setups require a trend-aligned EMA reaction", () => {
+  const long = baseCandles();
+  const index = 75;
+  const longFast = ema(long.slice(0, index + 1).map((item) => item.c), 20)[index];
+  long[index] = { ...long[index], o: longFast - 0.02, l: longFast - 0.08, h: longFast + 0.12, c: longFast + 0.07, v: 90 };
+  assert.equal(detectCandidate(long, index)?.setup, "TREND_PULLBACK_LONG");
+
+  const short = downCandles();
+  const shortFast = ema(short.slice(0, index + 1).map((item) => item.c), 20)[index];
+  short[index] = { ...short[index], o: shortFast + 0.02, h: shortFast + 0.08, l: shortFast - 0.12, c: shortFast - 0.07, v: 90 };
+  assert.equal(detectCandidate(short, index)?.setup, "TREND_PULLBACK_SHORT");
 });

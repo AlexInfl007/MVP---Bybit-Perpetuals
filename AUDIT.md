@@ -1,5 +1,14 @@
 # Technical audit and implementation report
 
+## Evidence and cache validation iteration — 2026-07-14
+
+- Historical API pagination was runtime-verified with 15,000 closed BTCUSDT 15m candles: the first request used 15 Bybit pages and the second returned the same 15,000 rows from cache with zero network pages.
+- Validation decisions now require cross-market evidence covering at least three symbols and two timeframes with the configured positive-result ratio. A single strong market cannot unlock live publication.
+- The scanner contains symmetric reclaim, momentum breakout, breakout-retest and trend-pullback families, and reports dedicated formation/data/MTF/volume/OI/RR/regime/volatility/validation rejection counters.
+- Signal records contain an immutable confirmation candle, regime, data quality, confirming/counter factors, liquidity references, weighted score components, train/validation/OOS evidence and methodology assumptions.
+- Browser verification confirmed a 59/100 weighted score, 24 completed scanner rows, real cache telemetry, and a historical candle decision snapshot that labels non-aligned derivative sources unavailable.
+- Automated verification now contains 21 tests. Remaining limitations are tracked in `COMPLETION_MATRIX.md`; notably historical funding is not included in PnL and local filesystem caches are not a distributed production store.
+
 ## Implementation outcome — 2026-07-14
 
 - Critical live/backtest divergence was removed through a shared executable-entry plan. Both long and short directions use symmetric stop/target and lifecycle rules.

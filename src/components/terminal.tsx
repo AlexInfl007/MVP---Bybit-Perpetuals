@@ -11,7 +11,7 @@ import { AdvancedBacktestView } from "@/components/advanced-backtest-view";
 import { MarketChart } from "@/components/market-chart";
 import { MultiTimeframePanel } from "@/components/multi-timeframe-panel";
 import { WhyPriceMoving } from "@/components/why-price-moving";
-import type { AdvancedBacktestResult } from "@/lib/backtest-engine";
+import type { AdvancedBacktestResult, BacktestMetrics } from "@/lib/backtest-engine";
 import { detectLiquidityLevels, type LiquidityLevel } from "@/lib/liquidity-analysis";
 import type { ProfitabilityDecision } from "@/lib/strategy-validation";
 import { explainMarket } from "@/lib/market-explanation";
@@ -53,7 +53,26 @@ const symbols = [
   "ADAUSDT",
 ] as const;
 
-const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v3");
+type ValidationPayload = {
+  decision: ProfitabilityDecision;
+  calculatedAt: number;
+  evidence: {
+    candles: number;
+    from: number;
+    to: number;
+    train: AdvancedBacktestResult["train"];
+    validation: AdvancedBacktestResult["validation"];
+    outOfSample: AdvancedBacktestResult["outOfSample"];
+    walkForward: AdvancedBacktestResult["walkForward"];
+    robustness: AdvancedBacktestResult["robustness"];
+    bySetup: AdvancedBacktestResult["bySetup"];
+    byRegime: AdvancedBacktestResult["byRegime"];
+    byDirection: AdvancedBacktestResult["byDirection"];
+    assumptions: AdvancedBacktestResult["assumptions"];
+  };
+};
+
+const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v4");
 
 export function LegacyCandleChart({
   candles,
@@ -180,11 +199,7 @@ export default function Terminal() {
     [validation, setValidation] = useState<
       Record<string, AdvancedBacktestResult["verdict"]>
     >({}),
-    [profitability, setProfitability] = useState<Record<string, {
-      decision: ProfitabilityDecision;
-      calculatedAt: number;
-      evidence: { outOfSample: AdvancedBacktestResult["outOfSample"] };
-    }>>({});
+    [profitability, setProfitability] = useState<Record<string, ValidationPayload>>({});
   const requestRef = useRef<AbortController | null>(null);
   useEffect(() => {
     signalRepository.save(signals.slice(0, 200));
@@ -234,13 +249,15 @@ export default function Terminal() {
       });
       setError("");
       setLatency(Math.round(performance.now() - started));
-      const nextAnalysis = analyze(parseCandles(nextMarket), nextMarket);
+      const nextCandles = parseCandles(nextMarket);
+      const nextAnalysis = analyze(nextCandles, nextMarket);
       const candidate = nextAnalysis?.candidate;
       const livePlan = candidate
         ? materializeExecutionPlan(candidate, Number(nextMarket.ticker.lastPrice))
         : null;
-      const validationDecision = profitability[`${symbol}:${interval}`]?.decision;
-      const timeframeAllowed = mtfAnalysis?.setupTimeframe === interval && mtfAnalysis.allowed;
+      const validationEvidence = profitability[`${symbol}:${interval}`];
+      const validationDecision = validationEvidence?.decision;
+      const timeframeAllowed = mtfAnalysis?.symbol === symbol && mtfAnalysis.setupTimeframe === interval && mtfAnalysis.allowed;
       setSignals((current) => reconcileSignals(
         current,
         symbol,
@@ -254,12 +271,38 @@ export default function Terminal() {
         nextAnalysis &&
         candidate?.accepted &&
         livePlan &&
+        validationEvidence &&
         validationDecision?.liveAllowed === true &&
         timeframeAllowed === true &&
         nextMarket.status !== "stale" &&
         nextMarket.status !== "error"
       ) {
         const id = `${symbol}-${interval}-${nextAnalysis.last.t}-${nextAnalysis.signal}`;
+        const currentMtfLevels = mtfAnalysis?.symbol === symbol ? mtfLevels : [];
+        const signalLevels = [...detectLiquidityLevels(nextCandles, interval, nextMarket, 16), ...currentMtfLevels];
+        const nearest = [...signalLevels].sort((a, b) => a.distancePercent - b.distancePercent)[0] ?? null;
+        const target = signalLevels.filter((level) => livePlan.direction === "LONG" ? level.price > livePlan.entry : level.price < livePlan.entry)
+          .sort((a, b) => Math.abs(a.price - livePlan.entry) - Math.abs(b.price - livePlan.entry))[0] ?? null;
+        const signalExplanation = explainMarket({ candles: nextCandles, market: nextMarket, levels: signalLevels, mtf: mtfAnalysis, validation: {
+          status: validationDecision.status, liveAllowed: validationDecision.liveAllowed,
+          expectancyR: validationEvidence.evidence.outOfSample.expectancyR,
+          expectancyCiLow: validationEvidence.evidence.outOfSample.expectancyCiLow,
+          profitFactor: validationEvidence.evidence.outOfSample.profitFactor,
+        } });
+        const metricEvidence = (metrics: BacktestMetrics) => ({
+          trades: metrics.trades, winRate: metrics.winRate, expectancyR: metrics.expectancyR,
+          profitFactor: metrics.profitFactor, netR: metrics.netR, maxDrawdownR: metrics.maxDrawdownR,
+          averageWinR: metrics.averageWinR, averageLossR: metrics.averageLossR,
+          expectancyCiLow: metrics.expectancyCiLow, expectancyCiHigh: metrics.expectancyCiHigh,
+        });
+        const liquidityReference = (level: LiquidityLevel | null) => level ? ({
+          type: level.label, price: level.price, timeframe: level.sourceTimeframe, status: level.status,
+          timestamp: level.timestamp, reason: level.reasons.join(" · "),
+        }) : null;
+        const opposingFactors = livePlan.direction === "LONG" ? signalExplanation?.bearishFactors : signalExplanation?.bullishFactors;
+        const signalScore = Math.round(signalExplanation?.scoreComponents.reduce((sum, component) => sum + component.contribution, 0) ?? candidate.score);
+        const outOfSampleTrades = validationEvidence.evidence.outOfSample.tradeLog;
+        const averageRiskReward = outOfSampleTrades.length ? outOfSampleTrades.reduce((sum, trade) => sum + Math.abs(trade.target - trade.entry) / Math.abs(trade.entry - trade.stop), 0) / outOfSampleTrades.length : 0;
         setSignals((current) =>
           current.some((item) => item.id === id)
             ? current
@@ -269,7 +312,7 @@ export default function Terminal() {
                   symbol,
                   interval,
                   signal: candidate.setup,
-                  score: nextAnalysis.score,
+                  score: signalScore,
                   price: livePlan.entry,
                   stop: livePlan.stop,
                   target: livePlan.target,
@@ -285,6 +328,34 @@ export default function Terminal() {
                   parameterVersion: STRATEGY.parameterVersion,
                   validationStatus: validationDecision.status,
                   validationCheckedAt: validationDecision.checkedAt,
+                  marketRegime: candidate.regime,
+                  confirmationCandle: { ...nextAnalysis.last },
+                  dataQuality: Math.max(0, 100 - nextMarket.degraded.length * 12 - (nextMarket.status === "live" ? 0 : 20)),
+                  confirmingFactors: [...candidate.reasons, ...(mtfAnalysis?.reasons ?? [])],
+                  counterFactors: [...(opposingFactors?.map((factor) => factor.explanation) ?? []), ...(signalExplanation?.contradictions ?? [])],
+                  nearestLiquidity: liquidityReference(nearest),
+                  targetLiquidity: liquidityReference(target),
+                  scoreComponents: signalExplanation?.scoreComponents ?? [],
+                  historicalEvidence: {
+                    candles: validationEvidence.evidence.candles,
+                    periodFrom: validationEvidence.evidence.from,
+                    periodTo: validationEvidence.evidence.to,
+                    calculatedAt: validationEvidence.calculatedAt,
+                    train: metricEvidence(validationEvidence.evidence.train),
+                    validation: metricEvidence(validationEvidence.evidence.validation),
+                    untouchedTest: metricEvidence(validationEvidence.evidence.outOfSample),
+                    walkForward: validationEvidence.evidence.walkForward.map((fold) => ({ from: fold.testFrom, to: fold.testTo, trades: fold.test.trades, expectancyR: fold.test.expectancyR, profitFactor: fold.test.profitFactor })),
+                    averageRiskReward,
+                    assumptions: {
+                      feeBpsPerSide: validationEvidence.evidence.assumptions.feeBpsPerSide,
+                      slippageBpsPerSide: validationEvidence.evidence.assumptions.slippageBpsPerSide,
+                      spreadBpsPerSide: validationEvidence.evidence.assumptions.spreadBpsPerSide,
+                      fundingIncluded: validationEvidence.evidence.assumptions.fundingIncluded,
+                    },
+                    bySetup: Object.fromEntries(Object.entries(validationEvidence.evidence.bySetup).map(([name, metrics]) => [name, metricEvidence(metrics)])),
+                    byRegime: Object.fromEntries(Object.entries(validationEvidence.evidence.byRegime).map(([name, metrics]) => [name, metricEvidence(metrics)])),
+                    byDirection: Object.fromEntries(Object.entries(validationEvidence.evidence.byDirection).map(([name, metrics]) => [name, metricEvidence(metrics)])),
+                  },
                 },
                 ...current,
               ].slice(0, 50),
@@ -296,7 +367,7 @@ export default function Terminal() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [symbol, interval, profitability, mtfAnalysis]);
+  }, [symbol, interval, profitability, mtfAnalysis, mtfLevels]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -305,11 +376,7 @@ export default function Terminal() {
         .then(async (response) => {
           const payload = await response.json();
           if (!response.ok) throw new Error(payload.error || "Strategy validation unavailable");
-          return payload as {
-            decision: ProfitabilityDecision;
-            calculatedAt: number;
-            evidence: { outOfSample: AdvancedBacktestResult["outOfSample"] };
-          };
+          return payload as ValidationPayload;
         })
         .then((payload) => setProfitability((current) => ({ ...current, [`${symbol}:${interval}`]: payload })))
         .catch(() => { /* closed gate is the safe degraded state */ });
@@ -408,19 +475,28 @@ export default function Terminal() {
   const liveCandle = activeMarket
     ? normalizeCandles(activeMarket.klines, activeMarket.interval, activeMarket.receivedAt, false).candles.at(-1) ?? null
     : null;
-  const chartLevels = [
-    ...detectLiquidityLevels(candles, interval, activeMarket, 16),
-    ...mtfLevels.filter((level) => level.sourceTimeframe !== interval),
-  ];
-  const explanation = explainMarket({ candles, market: activeMarket, levels: chartLevels, mtf: mtfAnalysis });
-  const price = +(activeMarket?.ticker.lastPrice || 0),
-    change = +(activeMarket?.ticker.price24hPcnt || 0) * 100;
+  const activeMtf = mtfAnalysis?.symbol === symbol && mtfAnalysis.setupTimeframe === interval ? mtfAnalysis : null;
   const validationVerdict = validation[`${symbol}:${interval}`];
   const profitabilityEvidence = profitability[`${symbol}:${interval}`];
+  const chartLevels = [
+    ...detectLiquidityLevels(candles, interval, activeMarket, 16),
+    ...(activeMtf ? mtfLevels.filter((level) => level.sourceTimeframe !== interval) : []),
+  ];
+  const explanation = explainMarket({ candles, market: activeMarket, levels: chartLevels, mtf: activeMtf, validation: profitabilityEvidence ? {
+    status: profitabilityEvidence.decision.status,
+    liveAllowed: profitabilityEvidence.decision.liveAllowed,
+    expectancyR: profitabilityEvidence.evidence.outOfSample.expectancyR,
+    expectancyCiLow: profitabilityEvidence.evidence.outOfSample.expectancyCiLow,
+    profitFactor: profitabilityEvidence.evidence.outOfSample.profitFactor,
+  } : null });
+  const price = +(activeMarket?.ticker.lastPrice || 0),
+    change = +(activeMarket?.ticker.price24hPcnt || 0) * 100;
+  const explainableScore = Math.round(explanation?.scoreComponents.reduce((sum, component) => sum + component.contribution, 0) ?? 0);
   const signalQualified = Boolean(
     analysis?.candidate?.accepted &&
       profitabilityEvidence?.decision.liveAllowed &&
-      mtfAnalysis?.setupTimeframe === interval &&
+      mtfAnalysis?.symbol === symbol &&
+      mtfAnalysis.setupTimeframe === interval &&
       mtfAnalysis.allowed &&
       activeMarket &&
       activeMarket.status !== "stale" &&
@@ -516,6 +592,7 @@ export default function Terminal() {
                 analysis={analysis}
                 liveCandle={liveCandle}
                 levels={chartLevels}
+                market={activeMarket}
               />
             ) : (
               <div className="chart-loading">
@@ -536,11 +613,11 @@ export default function Terminal() {
                   className="ring"
                   style={
                     {
-                      "--score": `${analysis?.score || 0}%`,
+                      "--score": `${explainableScore}%`,
                     } as React.CSSProperties
                   }
                 >
-                  <b>{analysis?.score || 0}</b>
+                  <b>{explainableScore}</b>
                   <small>/100</small>
                 </div>
                 <div>
@@ -562,8 +639,8 @@ export default function Terminal() {
                   {analysis?.candidate && !signalQualified
                     ? analysis.candidate.rejectionReasons.length
                       ? analysis.candidate.rejectionReasons.join(" · ")
-                      : mtfAnalysis?.setupTimeframe === interval && !mtfAnalysis.allowed
-                        ? `MTF: ${mtfAnalysis.verdict}. ${mtfAnalysis.reasons.slice(0, 2).join(" · ")}`
+                      : activeMtf && !activeMtf.allowed
+                        ? `MTF: ${activeMtf.verdict}. ${activeMtf.reasons.slice(0, 2).join(" · ")}`
                       : profitabilityEvidence
                         ? `${profitabilityEvidence.decision.status}: ${profitabilityEvidence.decision.gates.filter((gate) => !gate.passed).map((gate) => gate.reason).slice(0, 3).join(" · ")}`
                         : "Strategy validation is pending; live publication is disabled."

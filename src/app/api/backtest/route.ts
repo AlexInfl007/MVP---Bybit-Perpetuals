@@ -5,7 +5,7 @@ import { fetchHistoricalCandles } from "@/lib/historical-data";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
 import { DATA_WINDOWS, isSupportedInterval, isSupportedSymbol } from "@/lib/strategy-config";
 import { evaluateProfitability } from "@/lib/strategy-validation";
-import { getCachedValidation, setCachedValidation, validationCacheKey } from "@/lib/validation-cache";
+import { getCachedValidation, listCachedValidations, setCachedValidation, validationCacheKey } from "@/lib/validation-cache";
 
 export const maxDuration = 60;
 
@@ -22,9 +22,14 @@ export async function GET(request: NextRequest) {
   try {
     const cacheKey = validationCacheKey(symbol, interval, requested);
     const cached = request.nextUrl.searchParams.get("refresh") === "1" ? null : getCachedValidation(cacheKey);
-    if (cached) return NextResponse.json({ ...cached.result, profitability: cached.decision, cache: { status: "hit", calculatedAt: cached.calculatedAt } }, {
-      headers: { "Cache-Control": "private, max-age=30", "X-Validation-Cache": "hit" },
-    });
+    if (cached) {
+      const peers = listCachedValidations().filter((item) => item !== cached).map((item) => item.result);
+      const decision = evaluateProfitability(cached.result, Date.now(), peers);
+      setCachedValidation(cacheKey, { ...cached, decision });
+      return NextResponse.json({ ...cached.result, profitability: decision, cache: { status: "hit", calculatedAt: cached.calculatedAt } }, {
+        headers: { "Cache-Control": "private, max-age=30", "X-Validation-Cache": "hit" },
+      });
+    }
     const history = await fetchHistoricalCandles({ symbol, interval, purpose: "backtest", requested });
     const candles = rawToCandles(history.candles.map((item) => [
       String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
@@ -32,7 +37,8 @@ export async function GET(request: NextRequest) {
     if (candles.length < 500) throw new Error(`Insufficient history: ${candles.length} candles`);
     const result = runAdvancedBacktest(symbol, interval, candles);
     const calculatedAt = Date.now();
-    const decision = evaluateProfitability(result, calculatedAt);
+    const peers = listCachedValidations(calculatedAt).map((item) => item.result);
+    const decision = evaluateProfitability(result, calculatedAt, peers);
     setCachedValidation(cacheKey, { result, decision, calculatedAt });
     return NextResponse.json({ ...result, profitability: decision, cache: { status: "miss", calculatedAt }, history: {
       requested: history.requested, loaded: candles.length, pages: history.pages,

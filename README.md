@@ -7,7 +7,12 @@
 - Long and short liquidity-reclaim and momentum-break strategies share one executable-entry plan in live and backtest code.
 - `GET /api/scanner?intervals=5,15,60` scans 8 active Bybit USDT perpetuals with bounded concurrency and reports candidate rejection counts.
 - `GET /api/validation?symbol=BTCUSDT&interval=15` returns compact cached evidence; `GET /api/backtest?...&candles=15000|30000|50000` returns the full report.
+- `GET /api/history?symbol=BTCUSDT&interval=15&purpose=backtest&limit=15000` returns configurable closed-candle history; repeated requests reuse the incremental server cache.
+- `GET /api/validation/matrix` exposes cross-market coverage and `/api/validation/recompute` performs the protected scheduled refresh configured in `vercel.json`.
 - Market explanations expose timestamped structure, liquidity, volume, OI, funding, public trade-flow, volatility and MTF evidence. Pressure/confidence values are explainable indices, not probabilities.
+- Historical candle clicks produce a bounded decision snapshot that cannot read future candles and labels unavailable historical derivative evidence instead of substituting current values.
+
+Local cache persistence uses the writable `.data` directory and falls back to process memory when the filesystem is read-only. A multi-instance/serverless deployment must provide shared durable database, KV or object storage; the bundled adapter is not cross-instance persistence.
 
 The verified BTCUSDT 15m run over 15,000 closed candles returned `OOS_FAILED` (96 untouched-test trades, -0.486R expectancy, 0.408 profit factor). Live signals therefore remain disabled. This result is evidence for the tested version and period, not a claim about future performance.
 

@@ -1,4 +1,4 @@
-import { atr, classifyRegime, type Candle, type Market, type MarketRegime } from "./market.ts";
+import { atr, classifyRegime, detectCandidate, type Candle, type Market, type MarketRegime } from "./market.ts";
 import type { LiquidityLevel } from "./liquidity-analysis.ts";
 import type { MultiTimeframeAnalysis } from "./multi-timeframe.ts";
 
@@ -142,11 +142,12 @@ export function detectMarketStructure(candles: Candle[], lookback = 300): Struct
 const factor = (input: Omit<ExplanationFactor, "id">): ExplanationFactor => ({ ...input, id: `${input.category}:${input.direction}:${input.timestamp}:${input.name}` });
 const clamp = (value: number) => Math.max(0, Math.min(100, value));
 
-export function explainMarket({ candles, market, levels, mtf }: {
+export function explainMarket({ candles, market, levels, mtf, validation }: {
   candles: Candle[];
   market: Market | null;
   levels: LiquidityLevel[];
   mtf?: MultiTimeframeAnalysis | null;
+  validation?: { status: string; liveAllowed: boolean; expectancyR: number; expectancyCiLow: number; profitFactor: number } | null;
 }): MarketExplanation | null {
   if (candles.length < 60 || !market) return null;
   const last = candles.at(-1)!;
@@ -154,6 +155,7 @@ export function explainMarket({ candles, market, levels, mtf }: {
   const prior = recent[0];
   const priceChange = (last.c / prior.o - 1) * 100;
   const structureEvents = detectMarketStructure(candles);
+  const candidate = detectCandidate(candles);
   const factors: ExplanationFactor[] = [];
   const latestStructure = structureEvents.filter((event) => event.direction !== "neutral").at(-1);
   if (latestStructure) factors.push(factor({ category: "structure", direction: latestStructure.direction, name: latestStructure.type.replaceAll("_", " "), value: latestStructure.price.toFixed(2), weight: 18, timeframe: market.interval, timestamp: latestStructure.timestamp, explanation: latestStructure.explanation, state: "active", evidence: [`reference ${latestStructure.referencePrice ?? "n/a"}`, `closed through ${new Date(last.t).toISOString()}`] }));
@@ -219,7 +221,7 @@ export function explainMarket({ candles, market, levels, mtf }: {
     { price: last.c + currentAtr * 2, distancePercent: currentAtr * 2 / last.c * 100, type: "volatility", timeframe: market.interval, reason: "Two-ATR upside reference; not a probability forecast", timestamp: last.t },
     { price: last.c - currentAtr * 2, distancePercent: currentAtr * 2 / last.c * 100, type: "volatility", timeframe: market.interval, reason: "Two-ATR downside reference; not a probability forecast", timestamp: last.t },
   ];
-  const component = (name: ExplanationScoreComponent["component"], score: number, weight: number, reason: string): ExplanationScoreComponent => ({ component: name, score: clamp(score), weight, contribution: clamp(score) * weight / 100, reason });
+  const component = (name: ExplanationScoreComponent["component"], score: number, weight: number, reason: string): ExplanationScoreComponent => ({ component: name, score: clamp(score), weight, contribution: clamp(score) * weight, reason });
   const scoreComponents = [
     component("structure", latestStructure ? 75 : 35, 0.14, latestStructure?.explanation || "No recent confirmed structure event"),
     component("liquidity", activeLevels.length ? Math.min(90, 45 + activeLevels.length * 3) : 20, 0.10, `${activeLevels.length} active/tested hypotheses`),
@@ -229,8 +231,8 @@ export function explainMarket({ candles, market, levels, mtf }: {
     component("funding", crowdedLong || crowdedShort ? 65 : 45, 0.05, `Funding ${(fundingNow * 100).toFixed(4)}%`),
     component("orderFlow", clamp(45 + Math.abs(tradeImbalance) * 60), 0.08, `${(tradeImbalance * 100).toFixed(1)}% trade imbalance`),
     component("multiTimeframe", mtf?.alignment === "aligned" ? 85 : mtf?.alignment === "conflict" ? 10 : 45, 0.12, mtf?.verdict || "MTF unavailable"),
-    component("riskReward", 50, 0.07, "No active setup plan to score"),
-    component("historicalStability", 0, 0.10, "Independent strategy evidence is evaluated by Profitability Filter"),
+    component("riskReward", candidate ? clamp(candidate.riskReward / 3 * 100) : 0, 0.07, candidate ? `${candidate.riskReward.toFixed(2)}R executable setup plan` : "No active setup plan to score"),
+    component("historicalStability", validation ? validation.liveAllowed ? 90 : validation.status === "OOS_FAILED" ? 10 : validation.status === "UNSTABLE" ? 20 : 35 : 0, 0.10, validation ? `${validation.status}: OOS ${validation.expectancyR.toFixed(3)}R, CI low ${validation.expectancyCiLow.toFixed(3)}R, PF ${validation.profitFactor.toFixed(2)}` : "Independent strategy evidence unavailable"),
     component("dataQuality", dataQuality, 0.08, market.degraded.length ? `Degraded: ${market.degraded.join(", ")}` : "All requested live sources available"),
   ];
   const higherDirections = mtf?.summaries.filter((item) => item.role === "context").map((item) => item.direction) || [];

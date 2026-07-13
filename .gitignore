@@ -6,3 +6,4 @@ npm-debug.log*
 *.tsbuildinfo
 .codex-*.log
 .codex-*.pid
+.data/

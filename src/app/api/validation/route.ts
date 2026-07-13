@@ -5,7 +5,7 @@ import { fetchHistoricalCandles } from "@/lib/historical-data";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
 import { DATA_WINDOWS, isSupportedInterval, isSupportedSymbol } from "@/lib/strategy-config";
 import { evaluateProfitability } from "@/lib/strategy-validation";
-import { getCachedValidation, setCachedValidation, validationCacheKey } from "@/lib/validation-cache";
+import { getCachedValidation, listCachedValidations, setCachedValidation, validationCacheKey } from "@/lib/validation-cache";
 
 export const maxDuration = 60;
 
@@ -27,15 +27,20 @@ export async function GET(request: NextRequest) {
       ]), interval);
       const result = runAdvancedBacktest(symbol, interval, candles);
       const calculatedAt = Date.now();
-      cached = setCachedValidation(key, { result, decision: evaluateProfitability(result, calculatedAt), calculatedAt });
+      const peers = listCachedValidations(calculatedAt).map((item) => item.result);
+      cached = setCachedValidation(key, { result, decision: evaluateProfitability(result, calculatedAt, peers), calculatedAt });
     }
-    const { result, decision, calculatedAt } = cached;
+    const { result, calculatedAt } = cached;
+    const peers = listCachedValidations().filter((item) => item !== cached).map((item) => item.result);
+    const decision = evaluateProfitability(result, Date.now(), peers);
+    setCachedValidation(key, { ...cached, decision });
     return NextResponse.json({
       symbol, interval, strategyVersion: result.methodology.strategyVersion,
       parameterVersion: result.methodology.parameterVersion,
       calculatedAt, decision,
       evidence: {
-        candles: result.candles, validation: result.validation, outOfSample: result.outOfSample,
+        candles: result.candles, from: result.from, to: result.to, train: result.train,
+        validation: result.validation, outOfSample: result.outOfSample, assumptions: result.assumptions,
         walkForward: result.walkForward, robustness: result.robustness, bySetup: result.bySetup,
         byRegime: result.byRegime, byDirection: result.byDirection,
       },

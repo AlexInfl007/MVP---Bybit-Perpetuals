@@ -4,8 +4,15 @@ import { classifyRegime, detectCandidate, normalizeCandles } from "@/lib/market"
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
 import { DATA_WINDOWS, SUPPORTED_SYMBOLS, isSupportedInterval, type SupportedInterval } from "@/lib/strategy-config";
 import { getCachedValidation, validationCacheKey } from "@/lib/validation-cache";
+import { listCachedValidations } from "@/lib/validation-cache";
+import { evaluateProfitability } from "@/lib/strategy-validation";
 
 type ScanTask = { symbol: string; interval: SupportedInterval };
+type ScanRow = {
+  symbol: string; interval: SupportedInterval; price?: number; regime?: string; lower?: number; upper?: number;
+  candidate: null | { setup: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> };
+  validationStatus?: string; validationFailedGates?: string[]; liveAllowed: boolean; closedThrough?: number; error: string | null;
+};
 
 export async function GET(request: NextRequest) {
   const rate = consumeRateLimit(requestKey(request, "scanner"), 12, 60_000);
@@ -14,16 +21,42 @@ export async function GET(request: NextRequest) {
   const intervals = requested.length ? [...new Set(requested)].slice(0, 3) : ["15" as const];
   const tasks: ScanTask[] = SUPPORTED_SYMBOLS.flatMap((symbol) => intervals.map((interval) => ({ symbol, interval })));
   try {
-    const rows = await mapConcurrent(tasks, 4, scanMarket);
+    const rawRows = await mapConcurrent(tasks, 4, scanMarket);
+    const rows = rawRows.map((row) => {
+      if (!row.candidate) return { ...row, mtfStatus: "not-applicable" as const };
+      const contextIntervals = row.interval === "5" ? ["15", "60"] : row.interval === "15" ? ["60"] : [];
+      const contexts = rawRows.filter((item) => item.symbol === row.symbol && contextIntervals.includes(item.interval));
+      const expected = row.candidate.direction === "LONG" ? "TREND_UP" : "TREND_DOWN";
+      const opposite = row.candidate.direction === "LONG" ? "TREND_DOWN" : "TREND_UP";
+      const conflict = contexts.some((item) => item.regime === opposite);
+      const aligned = contexts.some((item) => item.regime === expected) && !conflict;
+      return { ...row, mtfStatus: conflict ? "conflict" as const : aligned ? "aligned" as const : "mixed" as const, liveAllowed: row.liveAllowed && !conflict };
+    });
     const diagnostics = rows.reduce((counts, row) => {
       counts.scanned += 1;
       if (row.error) counts.dataUnavailable += 1;
       else if (!row.candidate) counts.noFormation += 1;
-      else if (!row.candidate.accepted) counts.qualityRejected += 1;
-      else if (!row.liveAllowed) counts.profitabilityFiltered += 1;
-      else counts.liveEligible += 1;
+      else {
+        counts.potentialSetups += 1;
+        if (!row.candidate.accepted) counts.qualityRejected += 1;
+        if (row.candidate.rejectionReasons.some((reason) => reason.startsWith("risk:"))) counts.poorRiskReward += 1;
+        if (row.candidate.rejectionReasons.some((reason) => reason.startsWith("volume:"))) counts.weakVolume += 1;
+        if (row.candidate.rejectionReasons.some((reason) => reason.startsWith("regime:"))) counts.regimeMismatch += 1;
+        const volatilityReason = row.candidate.rejectionReasons.find((reason) => reason.startsWith("volatility:"));
+        if (volatilityReason) {
+          const atrPercent = Number(volatilityReason.match(/ATR ([\d.]+)%/)?.[1] || 0);
+          if (atrPercent > 4) counts.excessiveVolatility += 1;
+          else counts.insufficientVolatility += 1;
+        }
+        if (row.mtfStatus === "conflict") counts.higherTimeframeConflict += 1;
+        if (row.validationStatus === "NOT_VALIDATED") counts.strategyNotValidated += 1;
+        if (row.validationStatus === "OOS_FAILED" || row.validationStatus === "UNSTABLE") counts.backtestRejected += 1;
+        if (!row.liveAllowed) counts.profitabilityFiltered += 1;
+        if (row.candidate.accepted && row.mtfStatus !== "conflict") counts.confirmedCandidates += 1;
+        if (row.liveAllowed) counts.liveEligible += 1;
+      }
       return counts;
-    }, { scanned: 0, dataUnavailable: 0, noFormation: 0, qualityRejected: 0, profitabilityFiltered: 0, liveEligible: 0 });
+    }, { scanned: 0, potentialSetups: 0, noFormation: 0, qualityRejected: 0, confirmedCandidates: 0, dataUnavailable: 0, higherTimeframeConflict: 0, weakVolume: 0, weakOiConfirmation: 0, poorRiskReward: 0, regimeMismatch: 0, excessiveVolatility: 0, insufficientVolatility: 0, strategyNotValidated: 0, backtestRejected: 0, profitabilityFiltered: 0, liveEligible: 0 });
     return NextResponse.json({ generatedAt: Date.now(), intervals, rows, diagnostics }, {
       headers: { "Cache-Control": "private, max-age=15, stale-while-revalidate=30" },
     });
@@ -32,7 +65,7 @@ export async function GET(request: NextRequest) {
   }
 }
 
-async function scanMarket({ symbol, interval }: ScanTask) {
+async function scanMarket({ symbol, interval }: ScanTask): Promise<ScanRow> {
   try {
     const [klineResult, tickerResult] = await Promise.all([
       fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=500`, 2),
@@ -45,12 +78,14 @@ async function scanMarket({ symbol, interval }: ScanTask) {
     const last = normalized.candles.at(-1)!;
     const range = normalized.candles.slice(-48);
     const cached = getCachedValidation(validationCacheKey(symbol, interval, DATA_WINDOWS.backtestMin));
+    const cachedDecision = cached ? evaluateProfitability(cached.result, Date.now(), listCachedValidations().filter((item) => item !== cached).map((item) => item.result)) : null;
     return {
       symbol, interval, price: Number(ticker.lastPrice || last.c), regime: candidate?.regime ?? classifyRegime(normalized.candles),
       lower: Math.min(...range.map((candle) => candle.l)), upper: Math.max(...range.map((candle) => candle.h)),
-      candidate: candidate ? { setup: candidate.setup, direction: candidate.direction, accepted: candidate.accepted, score: candidate.score, rejectionReasons: candidate.rejectionReasons } : null,
-      validationStatus: cached?.decision.status ?? "NOT_VALIDATED",
-      liveAllowed: cached?.decision.liveAllowed === true,
+      candidate: candidate ? { setup: candidate.setup, direction: candidate.direction, accepted: candidate.accepted, score: candidate.score, riskReward: candidate.riskReward, rejectionReasons: candidate.rejectionReasons, stages: candidate.stages } : null,
+      validationStatus: cachedDecision?.status ?? "NOT_VALIDATED",
+      validationFailedGates: cachedDecision?.gates.filter((gate) => !gate.passed).map((gate) => gate.gate) ?? [],
+      liveAllowed: cachedDecision?.liveAllowed === true,
       closedThrough: last.t,
       error: null,
     };

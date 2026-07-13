@@ -1,0 +1,49 @@
+import { NextResponse } from "next/server";
+import { VALIDATION_THRESHOLDS } from "@/lib/strategy-config";
+import { evaluateProfitability } from "@/lib/strategy-validation";
+import { getValidationCacheStats, listCachedValidations } from "@/lib/validation-cache";
+
+export async function GET() {
+  const cached = listCachedValidations();
+  const rows = cached.map((item) => {
+    const peers = cached.filter((peer) => peer !== item).map((peer) => peer.result);
+    const decision = evaluateProfitability(item.result, Date.now(), peers);
+    return {
+      symbol: item.result.symbol,
+      interval: item.result.interval,
+      strategyVersion: item.result.methodology.strategyVersion,
+      parameterVersion: item.result.methodology.parameterVersion,
+      calculatedAt: item.calculatedAt,
+      status: decision.status,
+      liveAllowed: decision.liveAllowed,
+      candles: item.result.candles,
+      outOfSample: {
+        trades: item.result.outOfSample.trades,
+        expectancyR: item.result.outOfSample.expectancyR,
+        profitFactor: item.result.outOfSample.profitFactor,
+        maxDrawdownR: item.result.outOfSample.maxDrawdownR,
+        expectancyCiLow: item.result.outOfSample.expectancyCiLow,
+        expectancyCiHigh: item.result.outOfSample.expectancyCiHigh,
+      },
+      failedGates: decision.gates.filter((gate) => !gate.passed),
+    };
+  });
+  const symbols = new Set(rows.map((row) => row.symbol)).size;
+  const timeframes = new Set(rows.map((row) => row.interval)).size;
+  const positive = rows.filter((row) => row.outOfSample.expectancyR > 0 && row.outOfSample.profitFactor >= VALIDATION_THRESHOLDS.minimumProfitFactor).length;
+  return NextResponse.json({
+    generatedAt: Date.now(),
+    coverage: {
+      results: rows.length,
+      symbols,
+      timeframes,
+      positive,
+      positiveRatio: rows.length ? positive / rows.length : 0,
+      requiredSymbols: VALIDATION_THRESHOLDS.minimumCrossSymbolResults,
+      requiredTimeframes: VALIDATION_THRESHOLDS.minimumCrossTimeframeResults,
+      requiredPositiveRatio: VALIDATION_THRESHOLDS.minimumPositiveCrossMarketRatio,
+    },
+    cache: getValidationCacheStats(),
+    rows,
+  }, { headers: { "Cache-Control": "private, max-age=30" } });
+}

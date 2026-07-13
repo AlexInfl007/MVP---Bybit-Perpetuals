@@ -76,6 +76,9 @@ export const STRATEGY = {
   slowEma: 50,
   minVolumeRatio: 1.2,
   breakoutVolumeRatio: 1.5,
+  retestVolumeRatio: 0.9,
+  pullbackVolumeRatio: 0.85,
+  pullbackAtrTolerance: 0.35,
   minAtrPercent: 0.12,
   maxAtrPercent: 4,
   targetR: 2,
@@ -102,7 +105,10 @@ export const VALIDATION_THRESHOLDS = {
   requirePositiveConfidenceLowerBound: true,
   requirePositiveStressedCosts: true,
   minimumPositiveSensitivityRatio: 0.6,
-  cacheTtlMs: 5 * 60_000,
+  minimumCrossSymbolResults: 3,
+  minimumCrossTimeframeResults: 2,
+  minimumPositiveCrossMarketRatio: 0.5,
+  cacheTtlMs: 24 * 60 * 60_000,
 } as const;
 
 export function isSupportedSymbol(value: string): value is SupportedSymbol {

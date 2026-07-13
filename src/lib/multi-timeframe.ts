@@ -12,6 +12,7 @@ export type TimeframeSummary = {
 };
 
 export type MultiTimeframeAnalysis = {
+  symbol?: string;
   setupTimeframe: SupportedInterval;
   summaries: TimeframeSummary[];
   alignment: "aligned" | "mixed" | "conflict";
