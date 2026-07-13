@@ -8,9 +8,10 @@ type MultiTimeframePanelProps = {
   symbol: string;
   interval: string;
   onLevels: (levels: LiquidityLevel[]) => void;
+  onAnalysis?: (analysis: MultiTimeframeAnalysis) => void;
 };
 
-export function MultiTimeframePanel({ symbol, interval, onLevels }: MultiTimeframePanelProps) {
+export function MultiTimeframePanel({ symbol, interval, onLevels, onAnalysis }: MultiTimeframePanelProps) {
   const key = `${symbol}:${interval}`;
   const [result, setResult] = useState<{ key: string; value: MultiTimeframeAnalysis | null }>({ key: "", value: null });
   const [error, setError] = useState("");
@@ -29,12 +30,13 @@ export function MultiTimeframePanel({ symbol, interval, onLevels }: MultiTimefra
         setResult({ key, value: payload });
         setError("");
         onLevels(payload.summaries.flatMap((item) => item.levels));
+        onAnalysis?.(payload);
       })
       .catch((reason) => {
         if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "MTF analysis unavailable");
       })
     return () => controller.abort();
-  }, [symbol, interval, key, onLevels]);
+  }, [symbol, interval, key, onLevels, onAnalysis]);
 
   return (
     <section className="mtf-panel" aria-label="Multi-timeframe analysis">

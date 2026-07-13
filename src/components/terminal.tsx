@@ -10,12 +10,17 @@ import {
 import { AdvancedBacktestView } from "@/components/advanced-backtest-view";
 import { MarketChart } from "@/components/market-chart";
 import { MultiTimeframePanel } from "@/components/multi-timeframe-panel";
+import { WhyPriceMoving } from "@/components/why-price-moving";
 import type { AdvancedBacktestResult } from "@/lib/backtest-engine";
 import { detectLiquidityLevels, type LiquidityLevel } from "@/lib/liquidity-analysis";
+import type { ProfitabilityDecision } from "@/lib/strategy-validation";
+import { explainMarket } from "@/lib/market-explanation";
+import type { MultiTimeframeAnalysis } from "@/lib/multi-timeframe";
 import {
   analyze,
   compact,
   formatPrice,
+  materializeExecutionPlan,
   normalizeCandles,
   parseCandles,
   type Candle,
@@ -44,11 +49,11 @@ const symbols = [
   "BNBUSDT",
   "XRPUSDT",
   "DOGEUSDT",
-  "TONUSDT",
+  "LINKUSDT",
   "ADAUSDT",
 ] as const;
 
-const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v2");
+const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v3");
 
 export function LegacyCandleChart({
   candles,
@@ -171,9 +176,15 @@ export default function Terminal() {
     [tab, setTab] = useState<(typeof tabs)[number]>("Terminal"),
     [signals, setSignals] = useState<SignalRecord[]>(() => signalRepository.load()),
     [mtfLevels, setMtfLevels] = useState<LiquidityLevel[]>([]),
+    [mtfAnalysis, setMtfAnalysis] = useState<MultiTimeframeAnalysis | null>(null),
     [validation, setValidation] = useState<
       Record<string, AdvancedBacktestResult["verdict"]>
-    >({});
+    >({}),
+    [profitability, setProfitability] = useState<Record<string, {
+      decision: ProfitabilityDecision;
+      calculatedAt: number;
+      evidence: { outOfSample: AdvancedBacktestResult["outOfSample"] };
+    }>>({});
   const requestRef = useRef<AbortController | null>(null);
   useEffect(() => {
     signalRepository.save(signals.slice(0, 200));
@@ -225,6 +236,11 @@ export default function Terminal() {
       setLatency(Math.round(performance.now() - started));
       const nextAnalysis = analyze(parseCandles(nextMarket), nextMarket);
       const candidate = nextAnalysis?.candidate;
+      const livePlan = candidate
+        ? materializeExecutionPlan(candidate, Number(nextMarket.ticker.lastPrice))
+        : null;
+      const validationDecision = profitability[`${symbol}:${interval}`]?.decision;
+      const timeframeAllowed = mtfAnalysis?.setupTimeframe === interval && mtfAnalysis.allowed;
       setSignals((current) => reconcileSignals(
         current,
         symbol,
@@ -237,6 +253,9 @@ export default function Terminal() {
       if (
         nextAnalysis &&
         candidate?.accepted &&
+        livePlan &&
+        validationDecision?.liveAllowed === true &&
+        timeframeAllowed === true &&
         nextMarket.status !== "stale" &&
         nextMarket.status !== "error"
       ) {
@@ -251,15 +270,21 @@ export default function Terminal() {
                   interval,
                   signal: candidate.setup,
                   score: nextAnalysis.score,
-                  price: nextAnalysis.last.c,
-                  stop: candidate.stop,
-                  target: candidate.target,
+                  price: livePlan.entry,
+                  stop: livePlan.stop,
+                  target: livePlan.target,
+                  direction: livePlan.direction,
+                  riskReward: livePlan.riskReward,
+                  expiryTime: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval] * STRATEGY.maxHoldingCandles,
+                  invalidationCondition: `${livePlan.direction === "LONG" ? "Close or trade at/below" : "Close or trade at/above"} ${formatPrice(livePlan.stop)}`,
                   createdAt: nextMarket.receivedAt,
                   candleTime: nextAnalysis.last.t,
                   status: "CONFIRMED" as const,
                   reasons: candidate.reasons,
                   strategyVersion: STRATEGY.version,
                   parameterVersion: STRATEGY.parameterVersion,
+                  validationStatus: validationDecision.status,
+                  validationCheckedAt: validationDecision.checkedAt,
                 },
                 ...current,
               ].slice(0, 50),
@@ -271,6 +296,25 @@ export default function Terminal() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
+  }, [symbol, interval, profitability, mtfAnalysis]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      fetch(`/api/validation?symbol=${symbol}&interval=${interval}`, { signal: controller.signal })
+        .then(async (response) => {
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || "Strategy validation unavailable");
+          return payload as {
+            decision: ProfitabilityDecision;
+            calculatedAt: number;
+            evidence: { outOfSample: AdvancedBacktestResult["outOfSample"] };
+          };
+        })
+        .then((payload) => setProfitability((current) => ({ ...current, [`${symbol}:${interval}`]: payload })))
+        .catch(() => { /* closed gate is the safe degraded state */ });
+    }, 1_000);
+    return () => { window.clearTimeout(timer); controller.abort(); };
   }, [symbol, interval]);
   useEffect(() => {
     const initialTimer = window.setTimeout(load, 600);
@@ -368,15 +412,23 @@ export default function Terminal() {
     ...detectLiquidityLevels(candles, interval, activeMarket, 16),
     ...mtfLevels.filter((level) => level.sourceTimeframe !== interval),
   ];
+  const explanation = explainMarket({ candles, market: activeMarket, levels: chartLevels, mtf: mtfAnalysis });
   const price = +(activeMarket?.ticker.lastPrice || 0),
     change = +(activeMarket?.ticker.price24hPcnt || 0) * 100;
   const validationVerdict = validation[`${symbol}:${interval}`];
+  const profitabilityEvidence = profitability[`${symbol}:${interval}`];
   const signalQualified = Boolean(
     analysis?.candidate?.accepted &&
+      profitabilityEvidence?.decision.liveAllowed &&
+      mtfAnalysis?.setupTimeframe === interval &&
+      mtfAnalysis.allowed &&
       activeMarket &&
       activeMarket.status !== "stale" &&
       activeMarket.status !== "error",
   );
+  const displayPlan = analysis?.candidate && price
+    ? materializeExecutionPlan(analysis.candidate, price)
+    : null;
   const liveAsks =
     analysis?.asks ??
     activeMarket?.orderbook.a.map((item) => [+item[0], +item[1]]) ??
@@ -476,7 +528,8 @@ export default function Terminal() {
               <span>ESTIMATED LIQUIDITY HYPOTHESES · NOT GUARANTEED ORDERS</span>
               <span>Closed-candle analysis · {interval}m</span>
             </div>
-            <MultiTimeframePanel symbol={symbol} interval={interval} onLevels={setMtfLevels} />
+            <MultiTimeframePanel symbol={symbol} interval={interval} onLevels={setMtfLevels} onAnalysis={setMtfAnalysis} />
+            <WhyPriceMoving explanation={explanation} />
             <div className="analysis">
               <div className="score">
                 <div
@@ -507,25 +560,31 @@ export default function Terminal() {
                 </b>
                 <p>
                   {analysis?.candidate && !signalQualified
-                    ? analysis.candidate.rejectionReasons.join(" · ")
+                    ? analysis.candidate.rejectionReasons.length
+                      ? analysis.candidate.rejectionReasons.join(" · ")
+                      : mtfAnalysis?.setupTimeframe === interval && !mtfAnalysis.allowed
+                        ? `MTF: ${mtfAnalysis.verdict}. ${mtfAnalysis.reasons.slice(0, 2).join(" · ")}`
+                      : profitabilityEvidence
+                        ? `${profitabilityEvidence.decision.status}: ${profitabilityEvidence.decision.gates.filter((gate) => !gate.passed).map((gate) => gate.reason).slice(0, 3).join(" · ")}`
+                        : "Strategy validation is pending; live publication is disabled."
                     : signalQualified
-                      ? `Closed-candle setup confirmed. Historical evidence: ${validationVerdict ?? "NOT RUN"}.`
-                      : "No supported setup on the latest closed candle."}
+                      ? `Closed-candle setup confirmed. ${profitabilityEvidence?.decision.status}; OOS expectancy ${profitabilityEvidence?.evidence.outOfSample.expectancyR.toFixed(3)}R.`
+                      : `No supported setup on the latest closed candle. Manual report: ${validationVerdict ?? "NOT RUN"}.`}
                 </p>
               </div>
               <div className="risk">
                 <small>RISK MAP</small>
                 <p>
                   <span>ENTRY</span>
-                  <b>{analysis ? formatPrice(analysis.last.c) : "—"}</b>
+                  <b>{displayPlan ? formatPrice(displayPlan.entry) : "—"}</b>
                 </p>
                 <p>
                   <span>INVALIDATION</span>
-                  <b>{analysis ? formatPrice(analysis.lower * 0.998) : "—"}</b>
+                  <b>{displayPlan ? formatPrice(displayPlan.stop) : "—"}</b>
                 </p>
                 <p>
                   <span>TARGET</span>
-                  <b>{analysis ? formatPrice(analysis.upper) : "—"}</b>
+                  <b>{displayPlan ? formatPrice(displayPlan.target) : "—"}</b>
                 </p>
               </div>
             </div>
@@ -580,14 +639,12 @@ export default function Terminal() {
         <div className="feature-shell">
           {tab === "Scanner" && (
             <ScannerView
-              market={activeMarket}
-              analysis={analysis}
               onOpen={() => setTab("Terminal")}
             />
           )}{" "}
           {tab === "Signals" && <SignalsView records={signals} />}{" "}
           {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} />}{" "}
-          {tab === "Data Health" && <DataHealthView market={activeMarket} />}{" "}
+          {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} />}{" "}
           {tab === "Backtest" && (
             <AdvancedBacktestView
               symbol={symbol}

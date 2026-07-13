@@ -1,5 +1,66 @@
 # Technical audit and implementation report
 
+## Implementation outcome — 2026-07-14
+
+- Critical live/backtest divergence was removed through a shared executable-entry plan. Both long and short directions use symmetric stop/target and lifecycle rules.
+- Automatic live gating now requires a versioned cached Profitability Filter decision. Manual opening of the Backtest tab is no longer required.
+- The strict filter evaluates validation and untouched OOS sample size, expectancy, 95% CI, profit factor, drawdown, walk-forward folds, period stability, top-three profit concentration, 1.5x costs and execution/target sensitivity.
+- Bootstrap/Monte Carlo evidence includes expectancy bounds and P95 drawdown. Reports include direction/setup/regime breakdown and buy-and-hold baseline.
+- A Market Explanation Engine and `Why Price Is Moving` panel provide timestamped structure, bullish/bearish factors, cautious OI/funding/order-book interpretations, contradictions, possible targets and component scores.
+- The scanner now processes 24 symbol/timeframe combinations (8 active contracts x 5m/15m/1h) with bounded concurrency and explicit data/no-formation/quality/profitability counts.
+- Signals include direction, expiry, invalidation condition, risk/reward and validation provenance; terminal states distinguish target reached and stopped.
+- The chart includes a click-driven candle inspector and Data Health reports REST delay, WebSocket state, last closed candle, gaps, duplicates, invalid/open rows, pagination and cache policy.
+
+### Verified real-data result
+
+`BTCUSDT 15m`, 15,000 closed Bybit candles: 96 untouched-test trades, expectancy `-0.486R`, profit factor `0.408`, 95% CI lower bound `-0.723R`, zero positive walk-forward folds. Status: `OOS_FAILED`; `liveAllowed=false`. Failed gates: expectancy, confidence interval, profit factor, drawdown, walk-forward, period stability, cost stress and sensitivity. The system correctly publishes no live strategy for this evidence.
+
+Runtime verification also processed all 24 scanner rows with zero data errors after replacing closed `TONUSDT` with active `LINKUSDT`. Browser verification confirmed the professional chart, MTF panel, explanation panel and scanner render without an application error overlay.
+
+## Повторный аудит по расширенному ТЗ — 2026-07-14
+
+### Проверенная базовая линия
+
+- `npm install` завершён без изменений зависимостей; lint, TypeScript, 11 тестов и production build проходят.
+- Public Bybit `/v5/market/time` и `/v5/market/kline` отвечают актуальными timestamp; локальные `/api/market`, `/api/history` и `/api/analysis` отвечают `200` реальными данными.
+- Ручная browser-проверка подтверждает: chart canvas, 900-свечной клиентский буфер, 8 слоёв, 4 MTF-карточки и WebSocket работают без console error или Next error overlay.
+- Нормализация удаляет открытую свечу из аналитики, сортирует и дедуплицирует данные; backtest входит не раньше следующей свечи и консервативно выбирает stop при неоднозначной intrabar-последовательности.
+
+### Критические дефекты
+
+1. **Live допускает стратегию без независимой валидации.** `validationVerdict` выводится в UI, но `signalQualified` и запись сигнала проверяют только candidate/data status. Это нарушает обязательный OOS/walk-forward gate.
+2. **Live/backtest расходятся по торговому плану.** Live сохраняет close сигнальной свечи как entry и исходные stop/target, а backtest использует следующий open и пересчитывает stop/target. Поэтому показанная live-логика не совпадает с проверенной.
+3. **Стратегии long-only.** Реализованы только `LIQUIDITY_RECLAIM_LONG` и `MOMENTUM_BREAKOUT_LONG`; при bearish-режиме система не может создать short-кандидата. Это одна из прямых причин редких/отсутствующих сигналов.
+4. **Нет строгого Profitability Filter.** PASS учитывает лишь минимум сделок, expectancy, PF и число положительных folds; отсутствуют лимит drawdown, confidence interval, концентрация прибыли, sensitivity, устойчивость по символам/периодам и комиссии stress test.
+5. **Нет заранее рассчитанного validation cache.** Полный backtest запускается из UI; live pipeline не имеет быстрого versioned результата по symbol/timeframe/setup/regime.
+
+### Функциональные пробелы относительно ТЗ
+
+- Нет отдельного Market Explanation Engine и панели `Why Price Is Moving` с bullish/bearish factors, contradictions и targets.
+- Market structure ограничена EMA/regime и swing liquidity; нет типизированных HH/HL/LH/LL, BOS, CHoCH, failed breakout и timestamped structural events.
+- Scanner показывает только выбранный рынок, а не поддерживаемую матрицу symbol/timeframe; aggregate candidate counters отсутствуют.
+- Signal score монолитный; нет вклада structure/liquidity/regime/volume/OI/funding/order-flow/MTF/RR/history/data.
+- Signal card не содержит direction, invalidation text, expiry, OOS stats, CI и last-backtest timestamp; lifecycle не различает target reached/stopped/filtered/data unavailable.
+- Backtest не имеет short breakdown, Monte Carlo/bootstrap, expectancy CI, parameter sensitivity, baseline comparison и period/profit-concentration diagnostics.
+- Candle tooltip показывает только OHLCV; candle explanation mode, ATR/relative volume/OI/funding/order-flow/strategy gates отсутствуют.
+- Data Health не показывает gap/duplicate counts, cache state и точную freshness каждой live-сущности.
+- Историческая выборка пагинируется, но не имеет persistent server cache или incremental merge между запросами.
+
+### Почему сигналы не появлялись
+
+- Детектор проверяет только последнюю закрытую свечу и честно возвращает `no valid setup`, если формации на ней нет.
+- Два существующих сетапа работают только в long-направлении; текущий проверенный рынок имел `TREND_DOWN` на setup и bearish 1h/5m.
+- Formation, volume, regime, volatility, risk и data gates должны пройти одновременно; rejected candidate не публикуется.
+- Исторический PASS ранее не являлся причиной отсутствия сигнала, потому что gate фактически не был подключён — это дефект, а не усиление качества.
+
+### Приоритет исправления
+
+1. Единый immutable execution plan для live/backtest и реальный OOS profitability gate.
+2. Симметричные short-стратегии, typed rejection reasons и полная candidate diagnostics.
+3. Market Explanation Engine и объяснимый component score.
+4. Расширенная validation/stability статистика и versioned cache.
+5. Multi-market scanner, candle inspector и расширенный Data Health.
+
 ## Первоначальные критические проблемы
 
 - Live-сигналы были скрыто заблокированы до ручного открытия Backtest и получения `PASS`.

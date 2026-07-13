@@ -4,6 +4,8 @@ import { safeMessage } from "@/lib/bybit-client";
 import { fetchHistoricalCandles } from "@/lib/historical-data";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
 import { DATA_WINDOWS, isSupportedInterval, isSupportedSymbol } from "@/lib/strategy-config";
+import { evaluateProfitability } from "@/lib/strategy-validation";
+import { getCachedValidation, setCachedValidation, validationCacheKey } from "@/lib/validation-cache";
 
 export const maxDuration = 60;
 
@@ -18,12 +20,21 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Unsupported symbol or interval", requestId }, { status: 400 });
   const startedAt = Date.now();
   try {
+    const cacheKey = validationCacheKey(symbol, interval, requested);
+    const cached = request.nextUrl.searchParams.get("refresh") === "1" ? null : getCachedValidation(cacheKey);
+    if (cached) return NextResponse.json({ ...cached.result, profitability: cached.decision, cache: { status: "hit", calculatedAt: cached.calculatedAt } }, {
+      headers: { "Cache-Control": "private, max-age=30", "X-Validation-Cache": "hit" },
+    });
     const history = await fetchHistoricalCandles({ symbol, interval, purpose: "backtest", requested });
     const candles = rawToCandles(history.candles.map((item) => [
       String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
     ]), interval);
     if (candles.length < 500) throw new Error(`Insufficient history: ${candles.length} candles`);
-    return NextResponse.json({ ...runAdvancedBacktest(symbol, interval, candles), history: {
+    const result = runAdvancedBacktest(symbol, interval, candles);
+    const calculatedAt = Date.now();
+    const decision = evaluateProfitability(result, calculatedAt);
+    setCachedValidation(cacheKey, { result, decision, calculatedAt });
+    return NextResponse.json({ ...result, profitability: decision, cache: { status: "miss", calculatedAt }, history: {
       requested: history.requested, loaded: candles.length, pages: history.pages,
       oldestTimestamp: history.oldestTimestamp, newestTimestamp: history.newestTimestamp,
     } }, {

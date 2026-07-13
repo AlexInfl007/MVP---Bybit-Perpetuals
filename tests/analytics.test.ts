@@ -1,13 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { atr, detectCandidate, ema, normalizeCandles, type Candle, type RawCandle } from "../src/lib/market.ts";
-import { calculateMetrics, resolveTrade, runAdvancedBacktest, type BacktestTrade } from "../src/lib/backtest-engine.ts";
+import { atr, detectCandidate, ema, materializeExecutionPlan, normalizeCandles, type Candle, type RawCandle } from "../src/lib/market.ts";
+import { calculateMetrics, calculateRobustness, resolveTrade, runAdvancedBacktest, type BacktestTrade } from "../src/lib/backtest-engine.ts";
 import { requireCandleList, requireList } from "../src/lib/bybit-client.ts";
 import { reconcileSignals, type StoredSignal } from "../src/lib/signal-store.ts";
 import { resolveHistoryLimit } from "../src/lib/historical-data.ts";
 import { detectLiquidityLevels } from "../src/lib/liquidity-analysis.ts";
 import { buildMultiTimeframeAnalysis } from "../src/lib/multi-timeframe.ts";
 import { DATA_WINDOWS } from "../src/lib/strategy-config.ts";
+import { evaluateProfitability } from "../src/lib/strategy-validation.ts";
+import { detectMarketStructure } from "../src/lib/market-explanation.ts";
 
 const step = 900_000;
 const raw = (t: number, o: number, h: number, l: number, c: number, v = 10): RawCandle =>
@@ -40,9 +42,15 @@ test("Bybit response validators reject malformed rows and preserve object lists"
 test("signal lifecycle reconciles active, target, stop and expiry deterministically", () => {
   const base: StoredSignal = { id: "a", symbol: "BTCUSDT", interval: "15", price: 100, stop: 99, target: 102, candleTime: 0, status: "CONFIRMED" };
   assert.equal(reconcileSignals([base], "BTCUSDT", "15", 100.5, step, step, 12)[0].status, "ACTIVE");
-  assert.equal(reconcileSignals([base], "BTCUSDT", "15", 102, step, step, 12)[0].status, "CLOSED");
-  assert.equal(reconcileSignals([base], "BTCUSDT", "15", 99, step, step, 12)[0].status, "INVALIDATED");
+  assert.equal(reconcileSignals([base], "BTCUSDT", "15", 102, step, step, 12)[0].status, "TARGET_REACHED");
+  assert.equal(reconcileSignals([base], "BTCUSDT", "15", 99, step, step, 12)[0].status, "STOPPED");
   assert.equal(reconcileSignals([base], "BTCUSDT", "15", 100, step * 13, step, 12)[0].status, "EXPIRED");
+});
+
+test("signal lifecycle handles short targets and stops symmetrically", () => {
+  const short: StoredSignal = { id: "short", symbol: "BTCUSDT", interval: "15", direction: "SHORT", price: 100, stop: 101, target: 98, candleTime: 0, status: "ACTIVE" };
+  assert.equal(reconcileSignals([short], "BTCUSDT", "15", 98, step, step, 12)[0].status, "TARGET_REACHED");
+  assert.equal(reconcileSignals([short], "BTCUSDT", "15", 101, step, step, 12)[0].status, "STOPPED");
 });
 
 test("EMA and ATR produce known numeric values", () => {
@@ -76,7 +84,7 @@ test("same-candle stop and target resolves conservatively as stop and includes c
 });
 
 test("expectancy, profit factor and drawdown are numerically correct", () => {
-  const template = { setup: "LIQUIDITY_RECLAIM_LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, outcome: "TARGET" } as const;
+  const template = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, costR: 0.1, outcome: "TARGET" } as const;
   const trades: BacktestTrade[] = [2, -1, -1, 2].map((resultR, index) => ({ ...template, signalTime: index * 3, resultR, outcome: resultR > 0 ? "TARGET" : "STOP" }));
   const result = calculateMetrics(trades);
   assert.equal(result.expectancyR, 0.5);
@@ -130,4 +138,50 @@ test("multi-timeframe analysis returns honest no valid setup instead of unbounde
   assert.equal(result.verdict, "no valid setup");
   assert.ok(result.reasons.some((reason) => reason.includes("closed candles")));
   assert.deepEqual(result.summaries.map((item) => item.timeframe), ["240", "60", "15", "5"]);
+});
+
+test("short setup detection and execution plan are symmetric and use an executable entry", () => {
+  const candles = baseCandles();
+  const index = 70;
+  const priorHigh = Math.max(...candles.slice(index - 30, index).map((item) => item.h));
+  candles[index] = { ...candles[index], o: priorHigh + 0.08, h: priorHigh + 0.2, l: priorHigh - 0.25, c: priorHigh - 0.1, v: 180 };
+  const candidate = detectCandidate(candles, index);
+  assert.equal(candidate?.setup, "LIQUIDITY_RECLAIM_SHORT");
+  assert.equal(candidate?.direction, "SHORT");
+  const plan = materializeExecutionPlan(candidate!, 105);
+  assert.equal(plan?.entry, 105);
+  assert.ok(plan!.stop > plan!.entry);
+  assert.ok(plan!.target < plan!.entry);
+  assert.equal(plan?.riskReward, 2);
+});
+
+test("short same-candle stop and target resolves conservatively as stop", () => {
+  const result = resolveTrade([{ t: 1, o: 100, h: 102, l: 97, c: 98, v: 1 }], 100, 101, 98, 0.2, "SHORT");
+  assert.deepEqual(result, { resultR: -1.2, outcome: "STOP", exitIndex: 0 });
+});
+
+test("profitability filter blocks weak evidence and admits only robust independent evidence", () => {
+  const weak = runAdvancedBacktest("BTCUSDT", "15", baseCandles(600));
+  assert.equal(evaluateProfitability(weak, 1).liveAllowed, false);
+
+  const template: BacktestTrade = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, costR: 0.1, resultR: 2, outcome: "TARGET" };
+  const trades = Array.from({ length: 40 }, (_, index) => ({ ...template, signalTime: index * 3, resultR: index % 2 ? -0.5 : 2, outcome: index % 2 ? "STOP" as const : "TARGET" as const }));
+  const metrics = calculateMetrics(trades);
+  const segment = { ...metrics, from: 0, to: 100, tradeLog: trades };
+  const robust = { ...weak, validation: segment, outOfSample: segment,
+    walkForward: [0, 1, 2].map((index) => ({ trainFrom: index, trainTo: index + 1, testFrom: index + 1, testTo: index + 2, train: metrics, test: metrics })),
+    robustness: { ...calculateRobustness(trades), sensitivity: Array.from({ length: 5 }, (_, index) => ({ scenario: `scenario-${index}`, trades: 40, expectancyR: 0.5, profitFactor: 2, maxDrawdownR: 3 })) },
+  };
+  const decision = evaluateProfitability(robust, 2);
+  assert.equal(decision.status, "WALK_FORWARD_PASSED");
+  assert.equal(decision.liveAllowed, true);
+  assert.ok(decision.gates.every((gate) => gate.passed));
+});
+
+test("market structure emits timestamped explainable movement states", () => {
+  const candles = baseCandles(120);
+  const events = detectMarketStructure(candles);
+  assert.ok(events.some((event) => event.type === "IMPULSE"));
+  assert.ok(events.every((event) => event.timestamp <= candles.at(-1)!.t));
+  assert.ok(events.every((event) => event.explanation.length > 10));
 });

@@ -53,10 +53,16 @@ export type MarketRegime =
   | "POSSIBLE_SQUEEZE"
   | "POSSIBLE_REVERSAL"
   | "UNCERTAIN";
-export type SetupId = "LIQUIDITY_RECLAIM_LONG" | "MOMENTUM_BREAKOUT_LONG";
+export type SetupId =
+  | "LIQUIDITY_RECLAIM_LONG"
+  | "LIQUIDITY_RECLAIM_SHORT"
+  | "MOMENTUM_BREAKOUT_LONG"
+  | "MOMENTUM_BREAKDOWN_SHORT";
+export type TradeDirection = "LONG" | "SHORT";
 export type PipelineStage = { stage: string; passed: boolean; reason: string };
 export type Candidate = {
   setup: SetupId;
+  direction: TradeDirection;
   accepted: boolean;
   reasons: string[];
   rejectionReasons: string[];
@@ -67,6 +73,14 @@ export type Candidate = {
   riskReward: number;
   regime: MarketRegime;
   stages: PipelineStage[];
+};
+
+export type ExecutionPlan = {
+  direction: TradeDirection;
+  entry: number;
+  stop: number;
+  target: number;
+  riskReward: number;
 };
 
 export type Analysis = {
@@ -198,22 +212,34 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1): 
   const averageVolume = history.reduce((sum, item) => sum + item.v, 0) / history.length;
   const volumeRatio = signal.v / (averageVolume || 1);
   const atrPercent = (currentAtr / signal.c) * 100;
-  const reclaim = signal.l < priorLow && signal.c > priorLow && signal.c > signal.o && volumeRatio >= STRATEGY.minVolumeRatio;
-  const breakout = signal.c > priorHigh && signal.c > signal.o && volumeRatio >= STRATEGY.breakoutVolumeRatio;
-  if (!reclaim && !breakout) return null;
-  const setup: SetupId = reclaim ? "LIQUIDITY_RECLAIM_LONG" : "MOMENTUM_BREAKOUT_LONG";
+  const reclaimLong = signal.l < priorLow && signal.c > priorLow && signal.c > signal.o && volumeRatio >= STRATEGY.minVolumeRatio;
+  const reclaimShort = signal.h > priorHigh && signal.c < priorHigh && signal.c < signal.o && volumeRatio >= STRATEGY.minVolumeRatio;
+  const breakoutLong = signal.c > priorHigh && signal.c > signal.o && volumeRatio >= STRATEGY.breakoutVolumeRatio;
+  const breakdownShort = signal.c < priorLow && signal.c < signal.o && volumeRatio >= STRATEGY.breakoutVolumeRatio;
+  if (!reclaimLong && !reclaimShort && !breakoutLong && !breakdownShort) return null;
+  const setup: SetupId = reclaimLong ? "LIQUIDITY_RECLAIM_LONG" : reclaimShort ? "LIQUIDITY_RECLAIM_SHORT" : breakoutLong ? "MOMENTUM_BREAKOUT_LONG" : "MOMENTUM_BREAKDOWN_SHORT";
+  const direction: TradeDirection = setup.endsWith("LONG") ? "LONG" : "SHORT";
   const regime = classifyRegime(candles, index);
-  const trendAligned = fast[index] > slow[index] && slow[index] > slow[index - 5];
-  const regimeAllowed = regime === "TREND_UP" || regime === "VOLATILITY_EXPANSION" || (reclaim && regime === "RANGE");
+  const trendAligned = direction === "LONG"
+    ? fast[index] > slow[index] && slow[index] > slow[index - 5]
+    : fast[index] < slow[index] && slow[index] < slow[index - 5];
+  const reclaim = reclaimLong || reclaimShort;
+  const regimeAllowed = direction === "LONG"
+    ? regime === "TREND_UP" || regime === "VOLATILITY_EXPANSION" || (reclaim && regime === "RANGE")
+    : regime === "TREND_DOWN" || regime === "VOLATILITY_EXPANSION" || (reclaim && regime === "RANGE");
   const volatilityAllowed = atrPercent >= STRATEGY.minAtrPercent && atrPercent <= STRATEGY.maxAtrPercent;
   const entry = signal.c;
-  const stop = Math.min(signal.l, entry - currentAtr * STRATEGY.stopAtrMultiple);
-  const risk = entry - stop;
-  const target = entry + risk * STRATEGY.targetR;
-  const riskReward = risk > 0 ? (target - entry) / risk : 0;
+  const stop = direction === "LONG"
+    ? Math.min(signal.l, entry - currentAtr * STRATEGY.stopAtrMultiple)
+    : Math.max(signal.h, entry + currentAtr * STRATEGY.stopAtrMultiple);
+  const risk = direction === "LONG" ? entry - stop : stop - entry;
+  const target = direction === "LONG" ? entry + risk * STRATEGY.targetR : entry - risk * STRATEGY.targetR;
+  const riskReward = risk > 0 ? Math.abs(target - entry) / risk : 0;
   const riskAllowed = risk > 0 && risk / entry <= 0.04 && riskReward >= STRATEGY.minRiskReward;
   const stages: PipelineStage[] = [
-    { stage: "formation", passed: true, reason: reclaim ? "Sweep and reclaim of the prior low" : "Close above prior high with volume" },
+    { stage: "formation", passed: true, reason: reclaim
+      ? `Sweep and reclaim of the prior ${direction === "LONG" ? "low" : "high"}`
+      : `Close ${direction === "LONG" ? "above prior high" : "below prior low"} with volume` },
     { stage: "volume", passed: volumeRatio >= (reclaim ? STRATEGY.minVolumeRatio : STRATEGY.breakoutVolumeRatio), reason: `Volume ${volumeRatio.toFixed(2)}×` },
     { stage: "regime", passed: regimeAllowed, reason: `${regime}${trendAligned ? " · trend aligned" : ""}` },
     { stage: "volatility", passed: volatilityAllowed, reason: `ATR ${atrPercent.toFixed(2)}%` },
@@ -222,7 +248,21 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1): 
   const rejectionReasons = stages.filter((item) => !item.passed).map((item) => `${item.stage}: ${item.reason}`);
   const reasons = stages.filter((item) => item.passed).map((item) => item.reason);
   const score = Math.min(92, 45 + stages.filter((item) => item.passed).length * 9 + (trendAligned ? 5 : 0));
-  return { setup, accepted: rejectionReasons.length === 0 && score >= STRATEGY.liveQualityThreshold, reasons, rejectionReasons, score, entry, stop, target, riskReward, regime, stages };
+  return { setup, direction, accepted: rejectionReasons.length === 0 && score >= STRATEGY.liveQualityThreshold, reasons, rejectionReasons, score, entry, stop, target, riskReward, regime, stages };
+}
+
+export function materializeExecutionPlan(candidate: Candidate, executableEntry: number): ExecutionPlan | null {
+  if (!Number.isFinite(executableEntry) || executableEntry <= 0) return null;
+  const minimumRisk = executableEntry * 0.001;
+  const candidateRisk = candidate.direction === "LONG"
+    ? executableEntry - candidate.stop
+    : candidate.stop - executableEntry;
+  const risk = Math.max(minimumRisk, candidateRisk);
+  const stop = candidate.direction === "LONG" ? executableEntry - risk : executableEntry + risk;
+  const target = candidate.direction === "LONG"
+    ? executableEntry + risk * STRATEGY.targetR
+    : executableEntry - risk * STRATEGY.targetR;
+  return { direction: candidate.direction, entry: executableEntry, stop, target, riskReward: STRATEGY.targetR };
 }
 
 export function analyze(candles: Candle[], market: Market | null): Analysis | null {

@@ -1,16 +1,19 @@
 import {
   detectCandidate,
+  materializeExecutionPlan,
   normalizeCandles,
   type Candle,
   type MarketRegime,
   type RawCandle,
   type SetupId,
+  type TradeDirection,
 } from "./market.ts";
 import { STRATEGY } from "./strategy-config.ts";
 
 export type TradeOutcome = "TARGET" | "STOP" | "TIME_EXIT";
 export type BacktestTrade = {
   setup: SetupId;
+  direction: TradeDirection;
   regime: MarketRegime;
   signalTime: number;
   entryTime: number;
@@ -19,11 +22,13 @@ export type BacktestTrade = {
   stop: number;
   target: number;
   resultR: number;
+  costR: number;
   outcome: TradeOutcome;
 };
 export type BacktestMetrics = {
   trades: number; wins: number; losses: number; winRate: number; expectancyR: number;
   profitFactor: number; netR: number; maxDrawdownR: number; averageWinR: number; averageLossR: number;
+  returnStdDevR: number; expectancyCiLow: number; expectancyCiHigh: number;
 };
 export type SegmentResult = BacktestMetrics & { from: number; to: number; tradeLog: BacktestTrade[] };
 export type WalkForwardFold = { trainFrom: number; trainTo: number; testFrom: number; testTo: number; train: BacktestMetrics; test: BacktestMetrics };
@@ -39,9 +44,21 @@ export type AdvancedBacktestResult = {
   walkForward: WalkForwardFold[];
   bySetup: Record<string, BacktestMetrics>;
   byRegime: Record<string, BacktestMetrics>;
+  byDirection: Record<string, BacktestMetrics>;
   verdict: "PASS" | "REJECT" | "INSUFFICIENT_SAMPLE";
   confidence: number;
   overfitWarning: boolean;
+  robustness: {
+    bootstrapTrials: number;
+    bootstrapExpectancyCiLow: number;
+    bootstrapExpectancyCiHigh: number;
+    bootstrapDrawdownP95: number;
+    topThreeProfitConcentration: number;
+    positivePeriodRatio: number;
+    stressedCostExpectancyR: number;
+    sensitivity: Array<{ scenario: string; trades: number; expectancyR: number; profitFactor: number; maxDrawdownR: number }>;
+  };
+  baseline: { buyAndHoldPercent: number };
   assumptions: {
     feeBpsPerSide: number;
     slippageBpsPerSide: number;
@@ -57,6 +74,7 @@ export type AdvancedBacktestResult = {
 const emptyMetrics = (): BacktestMetrics => ({
   trades: 0, wins: 0, losses: 0, winRate: 0, expectancyR: 0, profitFactor: 0,
   netR: 0, maxDrawdownR: 0, averageWinR: 0, averageLossR: 0,
+  returnStdDevR: 0, expectancyCiLow: 0, expectancyCiHigh: 0,
 });
 
 export function rawToCandles(rows: RawCandle[], interval = "15", now = Date.now()): Candle[] {
@@ -69,16 +87,18 @@ export function resolveTrade(
   stop: number,
   target: number,
   costR: number,
+  direction: TradeDirection = "LONG",
 ): { resultR: number; outcome: TradeOutcome; exitIndex: number } {
-  const risk = entry - stop;
+  const risk = Math.abs(entry - stop);
   for (let index = 0; index < future.length; index += 1) {
     const candle = future[index];
-    const stopped = candle.l <= stop;
-    const targeted = candle.h >= target;
+    const stopped = direction === "LONG" ? candle.l <= stop : candle.h >= stop;
+    const targeted = direction === "LONG" ? candle.h >= target : candle.l <= target;
     if (stopped) return { resultR: -1 - costR, outcome: "STOP", exitIndex: index };
-    if (targeted) return { resultR: (target - entry) / risk - costR, outcome: "TARGET", exitIndex: index };
+    if (targeted) return { resultR: Math.abs(target - entry) / risk - costR, outcome: "TARGET", exitIndex: index };
   }
-  const resultR = (future.at(-1)!.c - entry) / risk - costR;
+  const priceMove = direction === "LONG" ? future.at(-1)!.c - entry : entry - future.at(-1)!.c;
+  const resultR = priceMove / risk - costR;
   return { resultR, outcome: "TIME_EXIT", exitIndex: future.length - 1 };
 }
 
@@ -95,38 +115,49 @@ export function calculateMetrics(trades: BacktestTrade[]): BacktestMetrics {
   }
   const grossWin = wins.reduce((sum, value) => sum + value, 0);
   const grossLoss = Math.abs(losses.reduce((sum, value) => sum + value, 0));
+  const expectancyR = equity / outcomes.length;
+  const variance = outcomes.length > 1
+    ? outcomes.reduce((sum, value) => sum + (value - expectancyR) ** 2, 0) / (outcomes.length - 1)
+    : 0;
+  const returnStdDevR = Math.sqrt(variance);
+  const margin = outcomes.length > 1 ? 1.96 * returnStdDevR / Math.sqrt(outcomes.length) : 0;
   return {
     trades: outcomes.length, wins: wins.length, losses: losses.length,
-    winRate: wins.length / outcomes.length * 100, expectancyR: equity / outcomes.length,
+    winRate: wins.length / outcomes.length * 100, expectancyR,
     profitFactor: grossLoss ? grossWin / grossLoss : grossWin, netR: equity, maxDrawdownR,
     averageWinR: wins.length ? grossWin / wins.length : 0,
     averageLossR: losses.length ? grossLoss / losses.length : 0,
+    returnStdDevR, expectancyCiLow: expectancyR - margin, expectancyCiHigh: expectancyR + margin,
   };
 }
 
-function evaluate(candles: Candle[], start: number, end: number): SegmentResult {
+function evaluate(candles: Candle[], start: number, end: number, options: { entryDelayCandles?: number; costMultiplier?: number; targetR?: number } = {}): SegmentResult {
   const trades: BacktestTrade[] = [];
   const first = Math.max(STRATEGY.slowEma + 5, start);
   const last = Math.min(end, candles.length);
   for (let index = first; index < last - 1; index += 1) {
     const candidate = detectCandidate(candles, index);
     if (!candidate?.accepted) continue;
-    const entryIndex = index + 1;
-    const entry = candles[entryIndex].o;
-    const stop = Math.min(candidate.stop, entry - Math.max(entry * 0.001, entry - candidate.stop));
-    const risk = entry - stop;
+    const entryIndex = index + 1 + (options.entryDelayCandles ?? 0);
+    if (entryIndex >= last) continue;
+    const plan = materializeExecutionPlan(candidate, candles[entryIndex].o);
+    if (!plan) continue;
+    const { entry, stop } = plan;
+    const risk = Math.abs(entry - stop);
+    const targetR = options.targetR ?? STRATEGY.targetR;
+    const target = plan.direction === "LONG" ? entry + risk * targetR : entry - risk * targetR;
     if (!(risk > 0) || risk / entry > 0.04) continue;
-    const target = entry + risk * STRATEGY.targetR;
     const future = candles.slice(entryIndex, Math.min(entryIndex + STRATEGY.maxHoldingCandles, last));
     if (!future.length) continue;
     const roundTripBps = (STRATEGY.feeBpsPerSide + STRATEGY.slippageBpsPerSide + STRATEGY.spreadBpsPerSide) * 2;
-    const costR = entry * (roundTripBps / 10_000) / risk;
-    const resolved = resolveTrade(future, entry, stop, target, costR);
+    const costR = entry * (roundTripBps / 10_000) / risk * (options.costMultiplier ?? 1);
+    const resolved = resolveTrade(future, entry, stop, target, costR, candidate.direction);
     const exitIndex = entryIndex + resolved.exitIndex;
     trades.push({
-      setup: candidate.setup, regime: candidate.regime, signalTime: candles[index].t,
+      setup: candidate.setup, direction: candidate.direction, regime: candidate.regime, signalTime: candles[index].t,
       entryTime: candles[entryIndex].t, exitTime: candles[exitIndex].t, entry, stop, target,
       resultR: resolved.resultR, outcome: resolved.outcome,
+      costR,
     });
     index = exitIndex;
   }
@@ -136,7 +167,56 @@ function evaluate(candles: Candle[], start: number, end: number): SegmentResult 
   };
 }
 
-function groupMetrics(trades: BacktestTrade[], key: "setup" | "regime") {
+function percentile(values: number[], probability: number) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * probability))];
+}
+
+function maxDrawdown(outcomes: number[]) {
+  let equity = 0, peak = 0, drawdown = 0;
+  for (const value of outcomes) {
+    equity += value;
+    peak = Math.max(peak, equity);
+    drawdown = Math.max(drawdown, peak - equity);
+  }
+  return drawdown;
+}
+
+export function calculateRobustness(trades: BacktestTrade[], trials = 500): AdvancedBacktestResult["robustness"] {
+  if (!trades.length) return {
+    bootstrapTrials: trials, bootstrapExpectancyCiLow: 0, bootstrapExpectancyCiHigh: 0,
+    bootstrapDrawdownP95: 0, topThreeProfitConcentration: 0, positivePeriodRatio: 0,
+    stressedCostExpectancyR: 0, sensitivity: [],
+  };
+  let seed = 0x9e3779b9;
+  const random = () => {
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    return (seed >>> 0) / 0x1_0000_0000;
+  };
+  const expectations: number[] = [], drawdowns: number[] = [];
+  for (let trial = 0; trial < trials; trial += 1) {
+    const sample = Array.from({ length: trades.length }, () => trades[Math.floor(random() * trades.length)].resultR);
+    expectations.push(sample.reduce((sum, value) => sum + value, 0) / sample.length);
+    drawdowns.push(maxDrawdown(sample));
+  }
+  const wins = trades.map((item) => Math.max(0, item.resultR)).sort((a, b) => b - a);
+  const grossWin = wins.reduce((sum, value) => sum + value, 0);
+  const periodSize = Math.max(1, Math.ceil(trades.length / 4));
+  const periods = Array.from({ length: 4 }, (_, index) => trades.slice(index * periodSize, (index + 1) * periodSize)).filter((items) => items.length);
+  return {
+    bootstrapTrials: trials,
+    bootstrapExpectancyCiLow: percentile(expectations, 0.025),
+    bootstrapExpectancyCiHigh: percentile(expectations, 0.975),
+    bootstrapDrawdownP95: percentile(drawdowns, 0.95),
+    topThreeProfitConcentration: grossWin ? wins.slice(0, 3).reduce((sum, value) => sum + value, 0) / grossWin : 0,
+    positivePeriodRatio: periods.filter((items) => calculateMetrics(items).expectancyR > 0).length / periods.length,
+    stressedCostExpectancyR: trades.reduce((sum, item) => sum + item.resultR - item.costR * 0.5, 0) / trades.length,
+    sensitivity: [],
+  };
+}
+
+function groupMetrics(trades: BacktestTrade[], key: "setup" | "regime" | "direction") {
   const groups: Record<string, BacktestTrade[]> = {};
   for (const trade of trades) (groups[trade[key]] ??= []).push(trade);
   return Object.fromEntries(Object.entries(groups).map(([name, items]) => [name, calculateMetrics(items)]));
@@ -165,17 +245,31 @@ export function runAdvancedBacktest(symbol: string, interval: string, candles: C
   const outOfSample = evaluate(candles, validationEnd, candles.length);
   const folds = walkForward(candles);
   const allTrades = [...train.tradeLog, ...validation.tradeLog, ...outOfSample.tradeLog];
+  const independentTrades = [...validation.tradeLog, ...outOfSample.tradeLog];
   const enough = validation.trades >= 10 && outOfSample.trades >= 10;
   const positiveFolds = folds.filter((fold) => fold.test.expectancyR > 0).length;
   const passed = enough && validation.expectancyR > 0 && validation.profitFactor >= 1.1 &&
     outOfSample.expectancyR > 0 && outOfSample.profitFactor >= 1.1 && positiveFolds >= 2;
   const verdict = !enough ? "INSUFFICIENT_SAMPLE" : passed ? "PASS" : "REJECT";
+  const robustness = calculateRobustness(independentTrades);
+  robustness.sensitivity = [
+    ["base", {}],
+    ["costs-1.5x", { costMultiplier: 1.5 }],
+    ["entry-delay-1-candle", { entryDelayCandles: 1 }],
+    ["target-1.5R", { targetR: 1.5 }],
+    ["target-2.5R", { targetR: 2.5 }],
+  ].map(([scenario, options]) => {
+    const metrics = evaluate(candles, validationEnd, candles.length, options as { entryDelayCandles?: number; costMultiplier?: number; targetR?: number });
+    return { scenario: scenario as string, trades: metrics.trades, expectancyR: metrics.expectancyR, profitFactor: metrics.profitFactor, maxDrawdownR: metrics.maxDrawdownR };
+  });
   return {
     symbol, interval, candles: candles.length, from: candles[0]?.t ?? 0, to: candles.at(-1)?.t ?? 0,
     train, validation, outOfSample, walkForward: folds,
-    bySetup: groupMetrics(allTrades, "setup"), byRegime: groupMetrics(allTrades, "regime"),
+    bySetup: groupMetrics(allTrades, "setup"), byRegime: groupMetrics(allTrades, "regime"), byDirection: groupMetrics(allTrades, "direction"),
     verdict, confidence: Math.min(100, (Math.min(validation.trades, outOfSample.trades) / 30) * 100),
     overfitWarning: train.expectancyR > 0 && (validation.expectancyR <= 0 || outOfSample.expectancyR <= 0),
+    robustness,
+    baseline: { buyAndHoldPercent: candles.length > 1 ? (candles.at(-1)!.c / candles[0].o - 1) * 100 : 0 },
     assumptions: {
       feeBpsPerSide: STRATEGY.feeBpsPerSide, slippageBpsPerSide: STRATEGY.slippageBpsPerSide,
       spreadBpsPerSide: STRATEGY.spreadBpsPerSide, targetR: STRATEGY.targetR,

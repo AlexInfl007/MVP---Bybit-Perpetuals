@@ -5,7 +5,7 @@ export const SUPPORTED_SYMBOLS = [
   "BNBUSDT",
   "XRPUSDT",
   "DOGEUSDT",
-  "TONUSDT",
+  "LINKUSDT",
   "ADAUSDT",
 ] as const;
 
@@ -88,6 +88,21 @@ export const STRATEGY = {
   liveQualityThreshold: 70,
   staleAfterMs: 20_000,
   maxGapRatio: 0.05,
+} as const;
+
+export const VALIDATION_THRESHOLDS = {
+  minimumValidationTrades: 15,
+  minimumTestTrades: 15,
+  minimumExpectancyR: 0,
+  minimumProfitFactor: 1.15,
+  maximumDrawdownR: 12,
+  minimumPositiveWalkForwardFolds: 2,
+  minimumPositivePeriodRatio: 0.5,
+  maximumTopThreeProfitConcentration: 0.65,
+  requirePositiveConfidenceLowerBound: true,
+  requirePositiveStressedCosts: true,
+  minimumPositiveSensitivityRatio: 0.6,
+  cacheTtlMs: 5 * 60_000,
 } as const;
 
 export function isSupportedSymbol(value: string): value is SupportedSymbol {

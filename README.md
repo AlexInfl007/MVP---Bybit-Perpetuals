@@ -1,5 +1,16 @@
 # Axiom Flow — Bybit Liquidity Terminal
 
+## Current validation safety model (2026-07-14)
+
+- Live publication is closed by default and requires an automatic, versioned 15,000-candle validation result for the exact symbol/timeframe.
+- Every validation, untouched OOS, confidence-interval, profit-factor, drawdown, walk-forward, period-stability, profit-concentration, cost-stress and sensitivity gate must pass.
+- Long and short liquidity-reclaim and momentum-break strategies share one executable-entry plan in live and backtest code.
+- `GET /api/scanner?intervals=5,15,60` scans 8 active Bybit USDT perpetuals with bounded concurrency and reports candidate rejection counts.
+- `GET /api/validation?symbol=BTCUSDT&interval=15` returns compact cached evidence; `GET /api/backtest?...&candles=15000|30000|50000` returns the full report.
+- Market explanations expose timestamped structure, liquidity, volume, OI, funding, public trade-flow, volatility and MTF evidence. Pressure/confidence values are explainable indices, not probabilities.
+
+The verified BTCUSDT 15m run over 15,000 closed candles returned `OOS_FAILED` (96 untouched-test trades, -0.486R expectancy, 0.408 profit factor). Live signals therefore remain disabled. This result is evidence for the tested version and period, not a claim about future performance.
+
 Аналитический MVP для публичных данных Bybit USDT Perpetuals. Терминал показывает реальные market data, ищет два объяснимых closed-candle setup и проверяет ту же торговую логику на хронологическом backtest. Это исследовательский инструмент, а не торговая рекомендация и не гарантия результата.
 
 ## Быстрый запуск
@@ -91,9 +102,9 @@ Vercel: импортируйте репозиторий как Next.js project; 
 ## Известные ограничения
 
 - Нет автоторговли и приватных API.
-- Scanner пока анализирует выбранный рынок, а не параллельно все инструменты.
+- Scanner анализирует 8 активных рынков на 5m/15m/1h; автоматическая полная валидация каждой комбинации выполняется и кэшируется отдельно, чтобы не перегружать Bybit и интерфейс.
 - Funding cost не включён в PnL.
 - Нет серверной БД и reconciliation фактических outcomes.
 - In-memory rate limit не глобален в serverless.
-- SVG chart не заменяет полнофункциональный charting engine.
+- График использует Lightweight Charts с lazy history, ограниченным клиентским буфером и инспектором; исторические OI/funding/liquidations пока не привязаны к каждой прошлой свече.
 - Историческая устойчивость стратегии не заявляется без достаточного untouched OOS результата.

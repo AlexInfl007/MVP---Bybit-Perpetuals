@@ -4,6 +4,12 @@ import type {
   AdvancedBacktestResult,
   BacktestMetrics,
 } from "@/lib/backtest-engine";
+import type { ProfitabilityDecision } from "@/lib/strategy-validation";
+
+type BacktestPayload = AdvancedBacktestResult & {
+  profitability: ProfitabilityDecision;
+  cache?: { status: "hit" | "miss"; calculatedAt: number };
+};
 
 export function AdvancedBacktestView({
   symbol,
@@ -18,7 +24,7 @@ export function AdvancedBacktestView({
   const key = `${symbol}:${interval}:${candleTarget}`;
   const [state, setState] = useState<{
     key: string;
-    result?: AdvancedBacktestResult;
+    result?: BacktestPayload;
     error?: string;
   }>({ key: "" });
   const [refresh, setRefresh] = useState(0);
@@ -28,13 +34,13 @@ export function AdvancedBacktestView({
     const load = async () => {
       try {
         const response = await fetch(
-          `/api/backtest?symbol=${symbol}&interval=${interval}&candles=${candleTarget}`,
+          `/api/backtest?symbol=${symbol}&interval=${interval}&candles=${candleTarget}${refresh ? "&refresh=1" : ""}`,
           { signal: controller.signal },
         );
         const payload = await response.json();
         if (!response.ok)
           throw new Error(payload.error || "Backtest unavailable");
-        const result = payload as AdvancedBacktestResult;
+        const result = payload as BacktestPayload;
         setState({ key, result });
         reportValidation(result);
       } catch (error) {
@@ -117,8 +123,8 @@ export function AdvancedBacktestView({
             <option value={30000}>30,000 candles</option>
             <option value={50000}>50,000 candles</option>
           </select>
-          <span className={`verdict verdict-${result.verdict.toLowerCase()}`}>
-            {result.verdict.replaceAll("_", " ")}
+          <span className={`verdict verdict-${result.profitability.liveAllowed ? "pass" : "fail"}`}>
+            {result.profitability.status.replaceAll("_", " ")}
           </span>
         </div>
       </div>
@@ -135,20 +141,48 @@ export function AdvancedBacktestView({
         <MetricBlock title="VALIDATION · 20%" metrics={result.validation} />
         <MetricBlock title="UNTOUCHED TEST · 20%" metrics={result.outOfSample} />
         <div className="validation-card">
-          <small>QUALITY GATE</small>
+          <small>STRICT PROFITABILITY FILTER</small>
           <p>
-            PASS requires positive validation and untouched-test expectancy,
-            profit factor ≥1.10 and at least two positive walk-forward folds.
+            Automatic live publication is allowed only when every independent
+            evidence and robustness gate passes.
           </p>
-          <b className={result.verdict === "PASS" ? "green" : "red"}>
-            {result.verdict === "PASS"
-              ? "HISTORICAL EDGE DETECTED"
-              : "NEW SIGNALS SHOULD REMAIN FILTERED"}
+          <b className={result.profitability.liveAllowed ? "green" : "red"}>
+            {result.profitability.liveAllowed
+              ? "LIVE PUBLICATION ALLOWED"
+              : "LIVE PUBLICATION BLOCKED"}
           </b>
           {result.overfitWarning && (
             <em>Train-positive / OOS-negative: possible overfit.</em>
           )}
         </div>
+      </div>
+      <div className="walk-forward">
+        <small>PROFITABILITY FILTER · {result.cache?.status?.toUpperCase() || "COMPUTED"}</small>
+        {result.profitability.gates.map((gate) => (
+          <div className="walk-row" key={gate.gate}>
+            <span>{gate.gate.replaceAll("-", " ").toUpperCase()}</span>
+            <b className={gate.passed ? "green" : "red"}>{gate.passed ? "PASS" : "BLOCK"}</b>
+            <span>{gate.reason}</span>
+          </div>
+        ))}
+      </div>
+      <div className="stat-grid stat-grid-extended">
+        <div className="stat-card"><small>EXPECTANCY 95% CI</small><b>{metrics.expectancyCiLow.toFixed(2)}R — {metrics.expectancyCiHigh.toFixed(2)}R</b></div>
+        <div className="stat-card"><small>STRESSED COSTS</small><b>{result.robustness.stressedCostExpectancyR.toFixed(2)}R</b></div>
+        <div className="stat-card"><small>POSITIVE PERIODS</small><b>{(result.robustness.positivePeriodRatio * 100).toFixed(0)}%</b></div>
+        <div className="stat-card"><small>TOP-3 PROFIT SHARE</small><b>{(result.robustness.topThreeProfitConcentration * 100).toFixed(0)}%</b></div>
+        <div className="stat-card"><small>MONTE CARLO DD P95</small><b>{result.robustness.bootstrapDrawdownP95.toFixed(2)}R</b></div>
+      </div>
+      <div className="walk-forward">
+        <small>EXECUTION / PARAMETER SENSITIVITY</small>
+        {result.robustness.sensitivity.map((scenario) => (
+          <div className="walk-row" key={scenario.scenario}>
+            <span>{scenario.scenario.toUpperCase()}</span>
+            <b>{scenario.trades} trades</b>
+            <b className={scenario.expectancyR > 0 ? "green" : "red"}>{scenario.expectancyR.toFixed(2)}R</b>
+            <span>PF {scenario.profitFactor.toFixed(2)} · DD {scenario.maxDrawdownR.toFixed(1)}R</span>
+          </div>
+        ))}
       </div>
       <div className="backtest-detail">
         <div>

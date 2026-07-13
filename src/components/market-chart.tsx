@@ -79,6 +79,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [tooltip, setTooltip] = useState("");
+  const [inspectedCandle, setInspectedCandle] = useState<Candle | null>(null);
   const [autoScale, setAutoScale] = useState(true);
   const [countdown, setCountdown] = useState("");
   const [layers, setLayers] = useState<Record<LayerKey, boolean>>(() => {
@@ -90,10 +91,10 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   });
   const loading = historyKey !== `${symbol}:${interval}`;
 
-  const fetchPage = useCallback(async (end?: number) => {
+  const fetchPage = useCallback(async (end?: number, signal?: AbortSignal) => {
     const query = new URLSearchParams({ symbol, interval, count: String(end ? DATA_WINDOWS.visiblePage : DATA_WINDOWS.visibleInitial) });
     if (end) query.set("end", String(end));
-    const response = await fetch(`/api/history?${query}`);
+    const response = await fetch(`/api/history?${query}`, { signal });
     const payload = await response.json() as HistoryPayload & { error?: string };
     if (!response.ok) throw new Error(payload.error || "History unavailable");
     return payload;
@@ -130,7 +131,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     const controller = new AbortController();
     loadingRef.current = true;
     exhaustedRef.current = false;
-    fetchPage().then((payload) => {
+    fetchPage(undefined, controller.signal).then((payload) => {
       if (controller.signal.aborted) return;
       candlesRef.current = payload.candles;
       setCandles(payload.candles);
@@ -180,9 +181,16 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       setTooltip(bar && "open" in bar ? `O ${formatPrice(bar.open)}  H ${formatPrice(bar.high)}  L ${formatPrice(bar.low)}  C ${formatPrice(bar.close)}  V ${compact(vol?.value || 0)}` : "");
     };
     chart.subscribeCrosshairMove(crosshairHandler);
+    const clickHandler = (param: MouseEventParams<Time>) => {
+      if (!param.time) return;
+      const timestamp = Number(param.time) * 1_000;
+      setInspectedCandle(candlesRef.current.find((candle) => candle.t === timestamp) ?? null);
+    };
+    chart.subscribeClick(clickHandler);
     return () => {
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(visibleHandler);
       chart.unsubscribeCrosshairMove(crosshairHandler);
+      chart.unsubscribeClick(clickHandler);
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -307,6 +315,14 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         {layers.structure && analysis && <span>Structure {analysis.regime}</span>}
       </div>
       {tooltip && <div className="ohlcv-tooltip">{tooltip}</div>}
+      {inspectedCandle && <div className="candle-inspector" aria-label="Candle inspector">
+        <div><small>CANDLE INSPECTOR · CLOSED DATA</small><button onClick={() => setInspectedCandle(null)} aria-label="Close candle inspector">×</button></div>
+        <b>{new Date(inspectedCandle.t).toLocaleString("ru-RU")} · {interval}m</b>
+        <p>O {formatPrice(inspectedCandle.o)} · H {formatPrice(inspectedCandle.h)} · L {formatPrice(inspectedCandle.l)} · C {formatPrice(inspectedCandle.c)} · V {compact(inspectedCandle.v)}</p>
+        <p>Regime: {analysis?.regime ?? "unavailable"} · Signal: {analysis?.last.t === inspectedCandle.t ? analysis.signal : "no immutable signal record for this candle"}</p>
+        <p>Nearest estimated liquidity: {levels.length ? levels.slice().sort((a, b) => Math.abs(a.price - inspectedCandle.c) - Math.abs(b.price - inspectedCandle.c)).slice(0, 2).map((level) => `${level.sourceTimeframe}m ${formatPrice(level.price)} (${level.status})`).join(" · ") : "unavailable"}</p>
+        <p>Historical OI/funding/liquidations: not joined to this candle in the current dataset; current values are never presented as historical.</p>
+      </div>}
       {(loading || loadingOlder) && <div className="history-loader">{loading ? "Loading visible history…" : "Loading older candles…"}</div>}
       {historyError && <div className="chart-error">{historyError}</div>}
       <div className="chart-status">
