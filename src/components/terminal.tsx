@@ -43,6 +43,7 @@ import { conservativeCryptoCorrelationGroup, evaluateRisk, type AccountRiskState
 import { calculatePaperMetrics, createPaperTrade, evaluateDegradation, qualifyPaperTrading, reconcilePaperTrade, type PaperBacktestReference, type PaperTrade } from "@/lib/paper-trading";
 import { deriveStrategyLifecycle } from "@/lib/strategy-lifecycle";
 import { journalSyncState, loadServerJournal, mergeJournalClientRecords, saveServerJournal, type JournalSyncState } from "@/lib/journal-client";
+import { evaluateLiveProfitabilityFilter } from "@/lib/profitability-filter";
 
 const tabs = ["Terminal", "Scanner", "Signals", "Paper", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
 const timeframes = [
@@ -309,11 +310,30 @@ export default function Terminal() {
       const validationEvidence = profitability[`${symbol}:${interval}`];
       const validationDecision = validationEvidence?.decision;
       const setupDecision = candidate ? validationDecision?.setupEligibility[candidate.setup] : null;
-      const timeframeAllowed = mtfAnalysis?.symbol === symbol && mtfAnalysis.setupTimeframe === interval && mtfAnalysis.allowed;
+      const currentMtf = mtfAnalysis?.symbol === symbol && mtfAnalysis.setupTimeframe === interval ? mtfAnalysis : null;
+      const timeframeAllowed = currentMtf?.allowed === true;
+      const regimeStage = candidate?.stages.find((stage) => stage.stage === "regime");
+      const riskRewardStage = candidate?.stages.find((stage) => stage.stage === "risk-reward");
+      const profitabilityFilter = candidate && nextAnalysis ? evaluateLiveProfitabilityFilter({
+        checkedAt: nextMarket.receivedAt,
+        data: {
+          current: nextCriticalHealth.passed && streamStatusRef.current !== "stale" && streamStatusRef.current !== "error",
+          reason: nextCriticalHealth.passed ? `Critical data is current; WebSocket ${streamStatusRef.current}` : nextCriticalHealth.reason,
+        },
+        closedCandle: {
+          used: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval] <= nextMarket.receivedAt,
+          reason: `Decision candle closed at ${new Date(nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval]).toISOString()}`,
+        },
+        regime: { matched: regimeStage?.passed === true, reason: regimeStage?.reason ?? "Strategy regime evidence is unavailable" },
+        higherTimeframe: { conflictFree: timeframeAllowed, reason: currentMtf ? `${currentMtf.verdict}: ${currentMtf.reasons.join(" · ")}` : "Current multi-timeframe evidence is unavailable" },
+        executionPlan: livePlan,
+        riskReward: { acceptable: riskRewardStage?.passed === true, reason: riskRewardStage?.reason ?? "Risk/reward evidence is unavailable" },
+        setupEligibility: setupDecision,
+      }) : null;
       const account = accountRiskState(riskAccount, signalsRef.current);
       const liveRiskDecision = account && livePlan ? evaluateRisk({
         symbol, correlationGroup: conservativeCryptoCorrelationGroup(), plan: livePlan, account,
-        profitabilityApproved: setupDecision?.liveAllowed === true,
+        profitabilityApproved: profitabilityFilter?.liveAllowed === true,
         criticalDataHealthy: nextCriticalHealth.passed,
         executionHealthy: streamStatusRef.current !== "stale" && streamStatusRef.current !== "error",
         observedSlippageBps: Number(riskAccount.observedSlippageBps),
@@ -351,7 +371,7 @@ export default function Terminal() {
       }) : null;
       const paperQualification = baseline ? qualifyPaperTrading(calculatePaperMetrics(setupPaperTrades, nextMarket.receivedAt), baseline) : null;
       const strategyLifecycle = setupDecision && paperDegradation && paperQualification ? deriveStrategyLifecycle({
-        validationStatus: setupDecision.status, profitabilityApproved: setupDecision.liveAllowed,
+        validationStatus: setupDecision.status, profitabilityApproved: profitabilityFilter?.liveAllowed === true,
         qualification: paperQualification, degradation: paperDegradation,
       }) : null;
       const paperId = candidate && nextAnalysis ? `paper-${symbol}-${interval}-${nextAnalysis.last.t}-${candidate.setup}` : "";
@@ -361,7 +381,7 @@ export default function Terminal() {
         signalTime: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval], observedAt: nextMarket.receivedAt,
         expiresAt: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval] * (STRATEGY.maxHoldingCandles + 1),
         plan: livePlan, quotePrice: Number(nextMarket.ticker.lastPrice), bestBid, bestAsk,
-        profitabilityApproved: setupDecision?.liveAllowed === true, riskDecision: liveRiskDecision,
+        profitabilityApproved: profitabilityFilter?.liveAllowed === true, riskDecision: liveRiskDecision,
         dataHealthy: nextCriticalHealth.passed && streamStatusRef.current !== "stale" && streamStatusRef.current !== "error",
         featureSnapshot: { regime: candidate.regime, atrPercent: nextAnalysis.atr / nextAnalysis.last.c * 100, relativeVolume: nextAnalysis.volRatio, score: candidate.score, dataQuality },
         backtestReference: baseline,
@@ -380,7 +400,8 @@ export default function Terminal() {
         candidate?.accepted &&
         livePlan &&
         validationEvidence &&
-        setupDecision?.liveAllowed === true &&
+        setupDecision &&
+        profitabilityFilter?.liveAllowed === true &&
         timeframeAllowed === true &&
         nextCriticalHealth.passed &&
         streamStatusRef.current !== "stale" &&
@@ -632,10 +653,28 @@ export default function Terminal() {
   const displayPlan = analysis?.candidate && price
     ? materializeExecutionPlan(analysis.candidate, price)
     : null;
+  const activeRegimeStage = analysis?.candidate?.stages.find((stage) => stage.stage === "regime");
+  const activeRiskRewardStage = analysis?.candidate?.stages.find((stage) => stage.stage === "risk-reward");
+  const activeProfitabilityFilter = analysis?.candidate && analysis && activeMarket ? evaluateLiveProfitabilityFilter({
+    checkedAt: activeMarket.receivedAt,
+    data: {
+      current: criticalHealth.passed && stream.status !== "stale" && stream.status !== "error",
+      reason: criticalHealth.passed ? `Critical data is current; WebSocket ${stream.status}` : criticalHealth.reason,
+    },
+    closedCandle: {
+      used: analysis.last.t + INTERVAL_MS[interval as SupportedInterval] <= activeMarket.receivedAt,
+      reason: `Decision candle closed at ${new Date(analysis.last.t + INTERVAL_MS[interval as SupportedInterval]).toISOString()}`,
+    },
+    regime: { matched: activeRegimeStage?.passed === true, reason: activeRegimeStage?.reason ?? "Strategy regime evidence is unavailable" },
+    higherTimeframe: { conflictFree: activeMtf?.allowed === true, reason: activeMtf ? `${activeMtf.verdict}: ${activeMtf.reasons.join(" · ")}` : "Current multi-timeframe evidence is unavailable" },
+    executionPlan: displayPlan,
+    riskReward: { acceptable: activeRiskRewardStage?.passed === true, reason: activeRiskRewardStage?.reason ?? "Risk/reward evidence is unavailable" },
+    setupEligibility: activeSetupDecision,
+  }) : null;
   const activeAccountRisk = accountRiskState(riskAccount, signals);
   const activeRiskDecision = displayPlan && activeAccountRisk ? evaluateRisk({
     symbol, correlationGroup: conservativeCryptoCorrelationGroup(), plan: displayPlan, account: activeAccountRisk,
-    profitabilityApproved: activeSetupDecision?.liveAllowed === true,
+    profitabilityApproved: activeProfitabilityFilter?.liveAllowed === true,
     criticalDataHealthy: criticalHealth.passed,
     executionHealthy: stream.status !== "stale" && stream.status !== "error",
     observedSlippageBps: Number(riskAccount.observedSlippageBps),
@@ -653,35 +692,19 @@ export default function Terminal() {
   }) : null;
   const activePaperQualification = activePaperBaseline ? qualifyPaperTrading(calculatePaperMetrics(activePaperTrades), activePaperBaseline) : null;
   const activeStrategyLifecycle = activeSetupDecision && activeDegradation && activePaperQualification ? deriveStrategyLifecycle({
-    validationStatus: activeSetupDecision.status, profitabilityApproved: activeSetupDecision.liveAllowed,
+    validationStatus: activeSetupDecision.status, profitabilityApproved: activeProfitabilityFilter?.liveAllowed === true,
     qualification: activePaperQualification, degradation: activeDegradation,
   }) : null;
   const signalQualified = Boolean(
     analysis?.candidate?.accepted &&
-      activeSetupDecision?.liveAllowed &&
-      mtfAnalysis?.symbol === symbol &&
-      mtfAnalysis.setupTimeframe === interval &&
-      mtfAnalysis.allowed &&
-      criticalHealth.passed &&
-      stream.status !== "stale" &&
-      stream.status !== "error" &&
+      activeProfitabilityFilter?.liveAllowed &&
       activeRiskDecision?.allowed &&
       (activeStrategyLifecycle?.status === "PAPER_TRADING" || activeStrategyLifecycle?.status === "LIMITED_LIVE"),
   );
   const signalBlockReason = !analysis?.candidate
     ? ""
-    : analysis.candidate.rejectionReasons.length
-      ? analysis.candidate.rejectionReasons.join(" · ")
-      : !criticalHealth.passed
-        ? `Critical market data gate: ${criticalHealth.reason}.`
-        : stream.status === "stale" || stream.status === "error"
-          ? `WebSocket ${stream.status}; new signals stay paused until the stream recovers.`
-          : activeMtf && !activeMtf.allowed
-            ? `MTF: ${activeMtf.verdict}. ${activeMtf.reasons.slice(0, 2).join(" · ")}`
-            : !activeSetupDecision
-              ? "Strategy validation is pending; live publication is disabled."
-              : !activeSetupDecision.liveAllowed
-                ? `${analysis.candidate.setup} ${activeSetupDecision.status}: ${activeSetupDecision.failedReasons.slice(0, 3).join(" · ")}`
+    : !activeProfitabilityFilter?.liveAllowed
+      ? `Profitability Filter: ${activeProfitabilityFilter?.failedReasons.join(" · ") ?? "evaluation unavailable"}`
                 : !activeRiskDecision
                   ? "Risk Engine: complete the real account snapshot; live publication is disabled."
                 : !activeRiskDecision.allowed

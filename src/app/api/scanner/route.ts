@@ -1,12 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchBybit, requireCandleList, requireTicker, safeMessage } from "@/lib/bybit-client";
-import { classifyRegime, detectCandidate, normalizeCandles, type Candle, type SetupId } from "@/lib/market";
+import { classifyRegime, detectCandidate, materializeExecutionPlan, normalizeCandles, type Candle, type SetupId } from "@/lib/market";
 import { fetchHistoricalCandles, type HistoryPurpose } from "@/lib/historical-data";
 import { buildMultiTimeframeAnalysis } from "@/lib/multi-timeframe";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
 import { assessScannerData, finalizeScannerRows, selectScannerValidation, summarizeScannerDiagnostics, type ScannerCandidateRow } from "@/lib/scanner-route";
 import { BACKTEST_CONFIG, DATA_WINDOWS, INTERVAL_MS, OPPORTUNITY_SCANNER_CONFIG, STRATEGY, SUPPORTED_SYMBOLS, TIMEFRAME_PLANS, isSupportedInterval, type SupportedInterval, type SupportedSymbol } from "@/lib/strategy-config";
 import { listCachedValidations, type CachedValidation } from "@/lib/validation-cache";
+import { evaluateLiveProfitabilityFilter } from "@/lib/profitability-filter";
 
 type ScanTask = { symbol: SupportedSymbol; interval: SupportedInterval };
 type ScanRow = ScannerCandidateRow & { interval: SupportedInterval; candidate: null | { setup: SetupId; family: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> } };
@@ -80,6 +81,22 @@ async function scanMarket({ symbol, interval }: ScanTask, validations: CachedVal
     });
     const cachedDecision = cached?.decision ?? null;
     const setupDecision = candidate ? cachedDecision?.setupEligibility[candidate.setup] : null;
+    const livePlan = candidate ? materializeExecutionPlan(candidate, Number(ticker.lastPrice)) : null;
+    const regimeStage = candidate?.stages.find((stage) => stage.stage === "regime");
+    const riskRewardStage = candidate?.stages.find((stage) => stage.stage === "risk-reward");
+    const profitabilityFilter = candidate ? evaluateLiveProfitabilityFilter({
+      checkedAt: now,
+      data: { current: data.status === "LIVE", reason: data.reason },
+      closedCandle: {
+        used: Boolean(last && last.t + INTERVAL_MS[interval] <= now),
+        reason: last ? `Decision candle closed at ${new Date(last.t + INTERVAL_MS[interval]).toISOString()}` : "No closed decision candle is available",
+      },
+      regime: { matched: regimeStage?.passed === true, reason: regimeStage?.reason ?? "Strategy regime evidence is unavailable" },
+      higherTimeframe: { conflictFree: mtf.allowed, reason: `${mtf.verdict}: ${mtf.reasons.join(" · ")}` },
+      executionPlan: livePlan,
+      riskReward: { acceptable: riskRewardStage?.passed === true, reason: riskRewardStage?.reason ?? "Risk/reward evidence is unavailable" },
+      setupEligibility: setupDecision ?? null,
+    }) : null;
     return {
       symbol, interval, price: Number(ticker.lastPrice), regime: candidate?.regime ?? classifyRegime(normalized.candles),
       lower: Math.min(...range.map((candle) => candle.l)), upper: Math.max(...range.map((candle) => candle.h)),
@@ -98,7 +115,8 @@ async function scanMarket({ symbol, interval }: ScanTask, validations: CachedVal
       mtfStatus: mtf.alignment,
       mtfAllowed: mtf.allowed,
       mtfReasons: mtf.reasons,
-      profitabilityAllowed: setupDecision?.liveAllowed === true,
+      profitabilityFilter: profitabilityFilter ?? undefined,
+      profitabilityAllowed: profitabilityFilter?.liveAllowed === true,
       riskStatus: "ACCOUNT_CONTEXT_REQUIRED",
       riskReasons: ["Scanner has no authenticated real account snapshot; use the independent Risk Engine before publication"],
       dataStatus: data.status,

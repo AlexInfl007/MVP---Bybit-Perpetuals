@@ -10,7 +10,8 @@
 - Backtest `2026-07-14-phase6-v1` reproduces the live multi-timeframe directional veto with causally closed HTF/LTF candles and refuses to claim parity when any required historical window is incomplete.
 - Live publication is closed by default and requires an automatic, versioned 15,000-candle validation result for the exact symbol/timeframe.
 - Every validation, untouched OOS, confidence-interval, profit-factor, drawdown, walk-forward, period-stability, profit-concentration, full stress-suite and sensitivity gate must pass.
-- Profitability Filter `2026-07-14-phase7-v1` additionally requires at least two profitable untouched-test months, cross-symbol/timeframe independence and exposes every failed aggregate/setup gate verbatim.
+- Profitability Filter `2026-07-14-phase11-v1` is the single fail-closed live-candidate contract. Its 14 named gates cover current data, closed candles, regime fit, HTF conflict, immutable entry/stop/target, R/R, historical sample, independent net expectancy, PF/drawdown, period stability, asset/month independence, parameter stability, all-cost edge and stress resilience.
+- A candidate that misses any phase-11 gate receives `FILTERED` plus the exact observed reason. Scanner API rows expose the full versioned decision, and the terminal uses the same pure evaluator before Risk Engine or paper-lifecycle checks.
 - Those gates are evaluated independently for every setup ID; a profitable aggregate or another setup can never unlock an unproven setup.
 - Strategy `2.2.0` contains ten symmetric setup IDs across five non-duplicate families: liquidity reclaim, confirmed breakout/breakdown, breakout retest, trend pullback and range mean reversion. The typed catalogue documents every rule and expiration contract.
 - Validation also requires complete timestamped Bybit funding-rate and mark-price coverage plus a configurable train→validation→test expectancy-degradation ceiling.

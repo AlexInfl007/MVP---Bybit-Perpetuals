@@ -50,6 +50,14 @@ export type ScannerHistoricalStats = {
   checkedAt: number;
 };
 
+export type ScannerProfitabilityFilter = {
+  version: string;
+  status: "ELIGIBLE" | "FILTERED";
+  liveAllowed: boolean;
+  gates: Array<{ gate: string; label: string; passed: boolean; reason: string; evidence: string[] }>;
+  failedReasons: string[];
+};
+
 export type ScannerCandidateRow = {
   symbol: string;
   interval: string;
@@ -73,6 +81,7 @@ export type ScannerCandidateRow = {
   mtfStatus?: "aligned" | "mixed" | "conflict";
   mtfAllowed?: boolean;
   mtfReasons?: string[];
+  profitabilityFilter?: ScannerProfitabilityFilter;
   profitabilityAllowed?: boolean;
   riskStatus?: ScannerRiskStatus;
   riskReasons?: string[];
@@ -132,6 +141,18 @@ function candidateRejection(reason: string): ScannerRejection {
   if (normalized.includes("open interest") || normalized.includes("oi confirmation")) return { code: "WEAK_OI_CONFIRMATION", reason: `Weak OI confirmation: ${reason}` };
   if (normalized.startsWith("risk-reward:") || normalized.startsWith("risk:")) return { code: "POOR_RISK_REWARD", reason: `Poor risk/reward: ${reason.slice(reason.indexOf(":") + 1).trim()}` };
   return { code: "QUALITY_GATE_FAILED", reason };
+}
+
+function profitabilityFilterRejection(gate: ScannerProfitabilityFilter["gates"][number]): ScannerRejection {
+  const code: ScannerRejectionCode = gate.gate === "data-current" ? "STALE_DATA"
+    : gate.gate === "regime-match" ? "REGIME_MISMATCH"
+      : gate.gate === "higher-timeframe" ? "HIGHER_TIMEFRAME_CONFLICT"
+        : gate.gate === "risk-reward" ? "POOR_RISK_REWARD"
+          : gate.gate === "historical-sample" ? "LOW_SAMPLE_SIZE"
+            : gate.gate === "independent-expectancy" || gate.gate === "profit-factor-drawdown" ? "NEGATIVE_OOS_EXPECTANCY"
+              : gate.gate === "parameter-stability" || gate.gate === "period-stability" || gate.gate === "asset-month-independence" || gate.gate === "cost-resilience" || gate.gate === "stress-resilience" ? "UNSTABLE_PARAMETERS"
+                : "QUALITY_GATE_FAILED";
+  return { code, reason: `${gate.label}: ${gate.reason}` };
 }
 
 function uniqueRejections(rejections: ScannerRejection[]) {
@@ -208,6 +229,7 @@ export function finalizeScannerRows(rawRows: ScannerCandidateRow[]): ScannerCand
       ...(dataStatus === "LIVE" && !row.candidate ? [{ code: "NO_VALID_SETUP" as const, reason: "No valid setup on the latest closed candle" }] : []),
       ...((row.candidate?.rejectionReasons ?? []).map(candidateRejection)),
       ...(row.candidate && !mtfAllowed ? (row.mtfReasons?.map((reason) => ({ code: "HIGHER_TIMEFRAME_CONFLICT" as const, reason: `Higher timeframe conflict: ${reason}` })) ?? [{ code: "HIGHER_TIMEFRAME_CONFLICT" as const, reason: "Higher timeframe conflict" }]) : []),
+      ...((row.profitabilityFilter?.gates ?? []).filter((gate) => !gate.passed).map(profitabilityFilterRejection)),
       ...((row.validationFailedGates ?? []).map(validationRejection)),
       ...(row.candidate && row.validationStatus === "NOT_VALIDATED" ? [{ code: "STRATEGY_NOT_VALIDATED" as const, reason: "Strategy not validated: no setup-specific historical evidence" }] : []),
       ...(row.candidate?.accepted && row.profitabilityAllowed && row.riskStatus !== "APPROVED"

@@ -27,6 +27,8 @@ import type { Market } from "../src/lib/market.ts";
 import { conservativeCryptoCorrelationGroup, evaluateRisk, type RiskRequest } from "../src/lib/risk-engine.ts";
 import { calculatePaperMetrics, createPaperTrade, evaluateDegradation, qualifyPaperTrading, reconcilePaperTrade, type PaperBacktestReference, type PaperTrade } from "../src/lib/paper-trading.ts";
 import { canTransitionStrategy, deriveStrategyLifecycle } from "../src/lib/strategy-lifecycle.ts";
+import { evaluateLiveProfitabilityFilter, type ProfitabilityFilterInput, type ProfitabilityFilterGateId } from "../src/lib/profitability-filter.ts";
+import type { SetupEligibility } from "../src/lib/strategy-validation.ts";
 
 const step = 900_000;
 const raw = (t: number, o: number, h: number, l: number, c: number, v = 10): RawCandle =>
@@ -620,9 +622,91 @@ test("profitability filter blocks weak evidence and admits only robust independe
   const oneMonth = evaluateProfitability({ ...robust, outOfSample: oneMonthSegment, partitions: { ...robust.partitions, outOfSample: { ...robust.partitions.outOfSample, bySetup: { LIQUIDITY_RECLAIM_LONG: oneMonthMetrics } } } }, 2, peers);
   assert.ok(oneMonth.gates.some((gate) => gate.gate === "month-stability" && !gate.passed));
   assert.equal(oneMonth.setupEligibility.LIQUIDITY_RECLAIM_LONG.liveAllowed, false);
-  assert.equal(decision.version, "2026-07-14-phase7-v1");
+  assert.equal(decision.version, "2026-07-14-phase11-v1");
   assert.deepEqual(decision.failedReasons, []);
   assert.ok(degraded.failedReasons.some((reason) => reason.startsWith("train-oos-degradation:")));
+});
+
+test("phase 11 profitability filter enforces all fourteen live gates with exact FILTERED reasons", () => {
+  const metrics = calculateMetrics([]);
+  const validationGates = [
+    "validation-sample", "test-sample", "oos-expectancy", "confidence-interval", "profit-factor", "drawdown",
+    "train-oos-degradation", "funding-history", "live-backtest-parity", "walk-forward", "period-stability",
+    "month-stability", "profit-concentration", "cost-stress", "stress-suite", "sensitivity",
+    "cross-symbol-coverage", "cross-timeframe-coverage", "cross-market-stability",
+  ].map((gate) => ({ gate, passed: true, reason: `${gate} passed` }));
+  const eligibility: SetupEligibility = {
+    status: "WALK_FORWARD_PASSED",
+    liveAllowed: true,
+    gates: validationGates,
+    metrics: { train: metrics, validation: metrics, outOfSample: metrics },
+    crossMarket: { results: 6, symbols: 3, timeframes: 2, positiveRatio: 1 },
+    failedReasons: [],
+  };
+  const base: ProfitabilityFilterInput = {
+    checkedAt: 10,
+    data: { current: true, reason: "Critical feeds current" },
+    closedCandle: { used: true, reason: "Decision candle is closed" },
+    regime: { matched: true, reason: "TREND_UP allowed" },
+    higherTimeframe: { conflictFree: true, reason: "HTF aligned" },
+    executionPlan: { direction: "LONG", entry: 100, stop: 98, target: 104, riskReward: 2 },
+    riskReward: { acceptable: true, reason: "2.0R / 1.8R minimum" },
+    setupEligibility: eligibility,
+  };
+  const eligible = evaluateLiveProfitabilityFilter(base);
+  assert.equal(eligible.status, "ELIGIBLE");
+  assert.equal(eligible.liveAllowed, true);
+  assert.equal(eligible.version, "2026-07-14-phase11-v1");
+  assert.equal(eligible.gates.length, 14);
+  assert.deepEqual(eligible.failedReasons, []);
+
+  const historicalRepresentative: Partial<Record<ProfitabilityFilterGateId, string>> = {
+    "historical-sample": "test-sample",
+    "independent-expectancy": "oos-expectancy",
+    "profit-factor-drawdown": "drawdown",
+    "period-stability": "walk-forward",
+    "asset-month-independence": "cross-symbol-coverage",
+    "parameter-stability": "sensitivity",
+    "cost-resilience": "cost-stress",
+    "stress-resilience": "stress-suite",
+  };
+  const runtimeMutations: Partial<Record<ProfitabilityFilterGateId, (input: ProfitabilityFilterInput) => ProfitabilityFilterInput>> = {
+    "data-current": (input) => ({ ...input, data: { current: false, reason: "Ticker is 31s stale" } }),
+    "closed-candle": (input) => ({ ...input, closedCandle: { used: false, reason: "Decision candle is still open" } }),
+    "regime-match": (input) => ({ ...input, regime: { matched: false, reason: "RANGE is not allowed" } }),
+    "higher-timeframe": (input) => ({ ...input, higherTimeframe: { conflictFree: false, reason: "4h trend conflicts with LONG" } }),
+    "execution-plan": (input) => ({ ...input, executionPlan: null }),
+    "risk-reward": (input) => ({ ...input, riskReward: { acceptable: false, reason: "1.2R / 1.8R minimum" } }),
+  };
+  for (const gate of eligible.gates.map((item) => item.gate)) {
+    const runtimeMutation = runtimeMutations[gate];
+    const historicalGate = historicalRepresentative[gate];
+    const input = runtimeMutation ? runtimeMutation(base) : {
+      ...base,
+      setupEligibility: {
+        ...eligibility,
+        gates: eligibility.gates.map((item) => item.gate === historicalGate ? { ...item, passed: false, reason: `${item.gate} failed exactly` } : item),
+      },
+    };
+    const filtered = evaluateLiveProfitabilityFilter(input);
+    assert.equal(filtered.status, "FILTERED", `${gate} must filter the signal`);
+    assert.equal(filtered.liveAllowed, false, `${gate} must close live publication`);
+    const failed = filtered.gates.find((item) => item.gate === gate);
+    assert.equal(failed?.passed, false, `${gate} must expose its failed gate`);
+    assert.ok(filtered.failedReasons.some((reason) => reason.startsWith(`${failed?.label}:`) && reason.includes(failed!.reason)), `${gate} must expose the exact reason`);
+  }
+  const staleFilter = evaluateLiveProfitabilityFilter({ ...base, data: { current: false, reason: "Ticker is 31s stale" } });
+  const [scannerRow] = finalizeScannerRows([{
+    symbol: "BTCUSDT", interval: "15", candidate: {
+      setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", accepted: true, score: 80, riskReward: 2,
+      rejectionReasons: [], stages: [],
+    },
+    validationStatus: "WALK_FORWARD_PASSED", validationFailedGates: [], mtfStatus: "aligned", mtfAllowed: true,
+    profitabilityFilter: staleFilter, profitabilityAllowed: false, riskStatus: "ACCOUNT_CONTEXT_REQUIRED",
+    liveAllowed: false, dataStatus: "LIVE", error: null,
+  }]);
+  assert.equal(scannerRow.status, "FILTERED");
+  assert.ok(scannerRow.rejectionReasons?.includes("Current data: Ticker is 31s stale"));
 });
 
 test("risk engine sizes from effective stop distance with exact cost-aware fixture results", () => {

@@ -187,7 +187,7 @@ export const VALIDATION_THRESHOLDS = {
 } as const;
 
 export const PROFITABILITY_FILTER_CONFIG = {
-  version: "2026-07-14-phase7-v1",
+  version: "2026-07-14-phase11-v1",
 } as const;
 
 export const RISK_CONFIG = {

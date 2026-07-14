@@ -1,5 +1,23 @@
 # Technical audit and implementation report
 
+## Requested phase 11 / Profitability Filter audit — 2026-07-14
+
+### Pre-fix finding
+
+- Setup-specific historical profitability validation was already strict, but the first six MASTER SPEC gates (fresh data, closed candle, regime, HTF, known plan and R/R) were enforced by separate scanner/terminal branches rather than one auditable Profitability Filter verdict.
+- `setupDecision.liveAllowed` described historical eligibility only. Reusing it as `profitabilityApproved` could not prove that the current candidate also passed every runtime gate at the same observation time.
+- Scanner rejection codes exposed individual failures, but no returned object enumerated all 14 phase-11 gates and their exact evidence in one versioned decision.
+
+### Phase 11 outcome
+
+- `profitability-filter.ts` implements one pure fail-closed evaluator, version `2026-07-14-phase11-v1`, with exactly 14 named gates matching MASTER SPEC §11. It returns only `ELIGIBLE` when every gate passes; otherwise it returns `FILTERED` and every exact failed reason.
+- Runtime gates prove current critical data/stream state, a causally closed decision candle, strategy-regime compatibility, absence of critical HTF conflict, a directionally valid pre-known entry/stop/target and minimum R/R.
+- Historical gates preserve all existing setup-specific validation: validation/test sample, OOS expectancy and CI, PF/drawdown, train-to-test degradation, walk-forward/period/month stability, concentration, cross-symbol/timeframe/market coverage, sensitivity, complete funding and cost stress, historical MTF parity and the adverse stress suite. Missing or unknown evidence fails closed.
+- Scanner rows now return the complete Profitability Filter decision and include its exact failed reasons in visible rejections. Terminal publication, Risk Engine approval input and paper creation all consume the same decision instead of reconstructing phase-11 conditions independently.
+- Risk Engine and paper lifecycle remain downstream independent vetoes. No account assumptions, paper samples, live exchange orders, phase-12 backtest changes or later-phase work were added.
+- Deterministic coverage is 67 tests. A dedicated fixture proves the all-pass case, all 14 blocking paths, `FILTERED` status and exact reason propagation. ESLint, TypeScript, tests and production build pass.
+- The real BTCUSDT 15m result remains `OOS_FAILED` (`-0.431R`, PF `0.487`, 33.21R drawdown, 0/3 positive folds, 0/9 passing stress scenarios). Phase 11 correctly leaves every live signal filtered.
+
 ## Requested phase 10 / Opportunity Scanner pre-fix audit — 2026-07-14
 
 - The API counted technically confirmed candidates, but the row UI exposed only the downstream publication result. A valid closed-candle formation blocked by historical or account gates therefore appeared only as `FILTERED`, hiding whether scanner confirmation itself had passed.
