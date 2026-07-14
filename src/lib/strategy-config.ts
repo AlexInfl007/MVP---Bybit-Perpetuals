@@ -53,6 +53,15 @@ export const DATA_WINDOWS = {
   historyConcurrency: 4,
 } as const;
 
+export const OPPORTUNITY_SCANNER_CONFIG = {
+  version: "2026-07-14-phase10-v1",
+  defaultIntervals: ["5", "15", "60"] as const,
+  maximumRequestedIntervals: 3,
+  concurrency: 4,
+  minimumClosedCandles: 60,
+  maximumClosedCandleAgeIntervals: 2,
+} as const;
+
 export const BACKTEST_CONFIG = {
   version: "2026-07-14-phase6-v1",
   trainPercent: 60,

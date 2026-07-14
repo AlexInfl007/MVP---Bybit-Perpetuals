@@ -1,5 +1,25 @@
 # Technical audit and implementation report
 
+## Requested phase 10 / Opportunity Scanner pre-fix audit — 2026-07-14
+
+- The API counted technically confirmed candidates, but the row UI exposed only the downstream publication result. A valid closed-candle formation blocked by historical or account gates therefore appeared only as `FILTERED`, hiding whether scanner confirmation itself had passed.
+- Data failures were reduced to an error string. The scanner had no stable row-level `LIVE`/`STALE`/`INSUFFICIENT`/`UNAVAILABLE` contract, did not reject duplicate input explicitly and did not expose the age of the latest closed candle.
+- Rejections were free-form strings available primarily through hover. Mandatory categories such as low sample, negative OOS expectancy, excessive drawdown and unstable parameters could not be consumed reliably or inspected accessibly on touch devices.
+- Every market task could enumerate the durable validation cache separately, increasing shared-store work and allowing one scan response to mix different validation snapshots.
+
+### Requested phase 10 outcome
+
+- Scanner configuration `2026-07-14-phase10-v1` centralizes default intervals, bounded concurrency, the minimum 60 closed candles and a two-interval freshness ceiling. No strategy threshold, profitability gate or risk rule was reduced.
+- Closed-candle inputs are classified as `LIVE`, `STALE`, `INSUFFICIENT` or `UNAVAILABLE`. Too few candles, any gap, duplicate or invalid row blocks candidate detection; stale closed data is separately identified with its exact age.
+- Formation status is independent from publication status: each row now exposes `DATA_UNAVAILABLE`, `NO_SETUP`, `REJECTED` or `CONFIRMED`, while the existing fail-closed publication result remains `FILTERED`/`ELIGIBLE` as appropriate.
+- Stable typed rejection codes cover stale/insufficient data, no valid setup, regime mismatch, HTF conflict, weak volume/OI confirmation, poor R/R, low sample, negative OOS evidence, excessive drawdown, unstable parameters and strategy-not-validated. Account-risk and other quality gates remain explicit additional blockers.
+- The response uses one immutable validation-cache snapshot for all 24 bounded-concurrency tasks. Exact symbol/timeframe/candle/version selection chooses the newest compatible decision and ignores legacy cache shapes instead of misreporting a validation error as unavailable market data. Setup-specific OOS trades, expectancy, PF, drawdown, confidence interval and validation date remain attached only when real cached evidence exists.
+- Scanner rows display data age, formation/publication states, MTF/regime, historical evidence and every rejection code directly instead of requiring hover. Missing OI evidence is not invented: the OI rejection category is emitted only when a versioned strategy declares such a gate.
+- Three deterministic tests raise coverage from 63 to 66: they prove live/stale/insufficient closed-data classification, exact newest versioned validation selection and every mandatory rejection category. Existing scanner tests continue to prove MTF, profitability and independent risk blocking.
+- `npm run check` passed ESLint, TypeScript, all 66 tests and the production build. An unrestricted production-server scan against public Bybit data returned 8/8 `LIVE` rows, 8 honest `NO_SETUP` outcomes and zero eligible signals; BTC/DOGE/ADA retained `OOS_FAILED` rather than becoming data errors. The home page and health route returned HTTP 200.
+- Automated visual browser control could not initialize because the bundled browser runtime attempted to redefine its protected `process` property, and no standalone browser runner was installed. UI behavior is therefore supported by the production build, HTTP smoke check and source/test contracts, but not claimed as a completed screenshot interaction run in this environment.
+- The real strategy result is unchanged and remains `OOS_FAILED` (`-0.431R`, PF `0.487`, 33.21R drawdown, 0/3 positive folds, 0/9 passing stress scenarios). Phase 10 does not create a signal, weaken filters or enter later Profitability Filter/backtest/paper/risk phases.
+
 ## Phase 9 pre-fix audit — 2026-07-14
 
 - Signal and paper journals were browser-only. A reload survived, but another browser process, server restart or a closed client could not preserve/reconcile the authoritative lifecycle.

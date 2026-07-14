@@ -17,7 +17,7 @@ import { fetchHistoricalMarkPrices } from "../src/lib/historical-mark-price.ts";
 import { alignMarkerTime, buildChartAnnotationMarkers } from "../src/lib/chart-annotations.ts";
 import { deriveDataHealthRows, getMarketSourceTimestamp } from "../src/lib/data-health.ts";
 import { assembleMarketSnapshot } from "../src/lib/market-route.ts";
-import { finalizeScannerRows, summarizeScannerDiagnostics } from "../src/lib/scanner-route.ts";
+import { assessScannerData, finalizeScannerRows, selectScannerValidation, summarizeScannerDiagnostics } from "../src/lib/scanner-route.ts";
 import { parseBybitStreamMessage } from "../src/lib/bybit-stream.ts";
 import { mergeMarketSnapshots } from "../src/lib/market-state.ts";
 import { validateHistoryCacheEntry } from "../src/lib/history-cache.ts";
@@ -1100,11 +1100,79 @@ test("scanner helper finalizes non-candidate rows and blocks live eligibility on
     },
   ]);
   assert.equal(rows[0].liveAllowed, false);
+  assert.equal(rows[0].formationStatus, "REJECTED");
   assert.equal(rows[0].status, "FILTERED");
-  assert.ok(rows[0].rejectionReasons?.some((reason) => reason.startsWith("HTF conflict:")));
+  assert.ok(rows[0].rejections?.some((item) => item.code === "HIGHER_TIMEFRAME_CONFLICT"));
   assert.equal(rows[1].mtfStatus, "mixed");
+  assert.equal(rows[1].formationStatus, "NO_SETUP");
   assert.equal(rows[1].status, "NO_SETUP");
-  assert.ok(rows[1].mtfReasons?.some((reason) => reason.includes("No supported formation")));
+  assert.ok(rows[1].rejections?.some((item) => item.code === "NO_VALID_SETUP"));
+});
+
+test("scanner data assessment distinguishes live, stale and structurally insufficient closed candles", () => {
+  const live = assessScannerData({ candleCount: 60, minimumCandles: 60, duplicates: 0, invalid: 0, gaps: 0, latestOpenTime: step * 9, intervalMs: step, now: step * 10, maximumAgeIntervals: 2 });
+  assert.deepEqual(live, { status: "LIVE", reason: "Closed-candle data is current and continuous", latestClosedAt: step * 10, ageMs: 0 });
+
+  const stale = assessScannerData({ candleCount: 60, minimumCandles: 60, duplicates: 0, invalid: 0, gaps: 0, latestOpenTime: step * 6, intervalMs: step, now: step * 10, maximumAgeIntervals: 2 });
+  assert.equal(stale.status, "STALE");
+  assert.equal(stale.ageMs, step * 3);
+
+  const insufficient = assessScannerData({ candleCount: 59, minimumCandles: 60, duplicates: 1, invalid: 2, gaps: 3, latestOpenTime: step * 9, intervalMs: step, now: step * 10, maximumAgeIntervals: 2 });
+  assert.equal(insufficient.status, "INSUFFICIENT");
+  assert.match(insufficient.reason, /59\/60 closed candles, 3 gaps, 1 duplicates, 2 invalid rows/);
+});
+
+test("scanner selects the newest exact versioned validation and ignores incompatible legacy cache entries", () => {
+  const target = { symbol: "BTCUSDT", interval: "15", candles: 15_000, strategyVersion: "2.2.0", parameterVersion: "phase10", backtestVersion: "phase6" };
+  const reference = (calculatedAt: number, overrides: Record<string, unknown> = {}) => ({
+    calculatedAt,
+    result: { symbol: "BTCUSDT", interval: "15", candles: 15_000, methodology: { strategyVersion: "2.2.0", parameterVersion: "phase10", backtestVersion: "phase6" }, ...overrides },
+    decision: { setupEligibility: {} },
+  });
+  const selected = selectScannerValidation([
+    reference(100),
+    reference(400, { methodology: { strategyVersion: "2.1.0", parameterVersion: "legacy", backtestVersion: "phase5" } }),
+    { ...reference(500), decision: {} },
+    reference(300),
+  ], target);
+  assert.equal(selected?.calculatedAt, 300);
+  assert.equal(selectScannerValidation([reference(100, { symbol: "ETHUSDT" })], target), null);
+});
+
+test("scanner exposes every mandatory Opportunity Scanner rejection category as a stable code", () => {
+  const rows = finalizeScannerRows([
+    {
+      symbol: "BTCUSDT", interval: "15", candidate: null, dataStatus: "STALE", dataReason: "Stale data fixture", liveAllowed: false, error: null,
+    },
+    {
+      symbol: "ETHUSDT", interval: "15", candidate: null, dataStatus: "INSUFFICIENT", dataReason: "Insufficient data fixture", liveAllowed: false, error: null,
+    },
+    {
+      symbol: "SOLUSDT", interval: "15", candidate: null, dataStatus: "LIVE", liveAllowed: false, error: null,
+    },
+    {
+      symbol: "BNBUSDT",
+      interval: "15",
+      dataStatus: "LIVE",
+      candidate: {
+        setup: "BREAKOUT_RETEST_LONG", direction: "LONG", accepted: false, score: 60, riskReward: 1.2,
+        rejectionReasons: ["regime: RANGE", "volume: Volume 0.50×", "open interest confirmation unavailable", "risk-reward: Risk 5.00% · 1.2R"], stages: [],
+      },
+      validationStatus: "NOT_VALIDATED",
+      validationFailedGates: ["validation-sample", "oos-expectancy", "drawdown", "sensitivity"],
+      mtfStatus: "conflict",
+      mtfAllowed: false,
+      mtfReasons: ["4h trend conflicts"],
+      liveAllowed: false,
+      error: null,
+    },
+  ]);
+  const codes = new Set(rows.flatMap((row) => row.rejections?.map((item) => item.code) ?? []));
+  for (const code of [
+    "STALE_DATA", "INSUFFICIENT_DATA", "NO_VALID_SETUP", "REGIME_MISMATCH", "HIGHER_TIMEFRAME_CONFLICT",
+    "WEAK_VOLUME_CONFIRMATION", "WEAK_OI_CONFIRMATION", "POOR_RISK_REWARD", "LOW_SAMPLE_SIZE",
+    "NEGATIVE_OOS_EXPECTANCY", "EXCESSIVE_DRAWDOWN", "UNSTABLE_PARAMETERS", "STRATEGY_NOT_VALIDATED",
+  ]) assert.ok(codes.has(code as never), `missing rejection code ${code}`);
 });
 
 test("scanner diagnostics summarize unavailable data, filters and live-eligible rows", () => {
@@ -1195,7 +1263,7 @@ test("scanner keeps profitability and account-risk publication gates separate", 
   }]);
   assert.equal(row.status, "FILTERED");
   assert.equal(row.liveAllowed, false);
-  assert.ok(row.rejectionReasons?.some((reason) => reason.startsWith("risk:")));
+  assert.ok(row.rejections?.some((item) => item.code === "RISK_NOT_APPROVED"));
   const diagnostics = summarizeScannerDiagnostics([row]);
   assert.equal(diagnostics.profitabilityFiltered, 0);
   assert.equal(diagnostics.riskFiltered, 1);

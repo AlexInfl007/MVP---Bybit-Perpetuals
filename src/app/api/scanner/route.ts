@@ -4,11 +4,9 @@ import { classifyRegime, detectCandidate, normalizeCandles, type Candle, type Se
 import { fetchHistoricalCandles, type HistoryPurpose } from "@/lib/historical-data";
 import { buildMultiTimeframeAnalysis } from "@/lib/multi-timeframe";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
-import { finalizeScannerRows, summarizeScannerDiagnostics, type ScannerCandidateRow } from "@/lib/scanner-route";
-import { DATA_WINDOWS, SUPPORTED_SYMBOLS, TIMEFRAME_PLANS, isSupportedInterval, type SupportedInterval, type SupportedSymbol } from "@/lib/strategy-config";
-import { getCachedValidation, validationCacheKey } from "@/lib/validation-cache";
-import { listCachedValidations } from "@/lib/validation-cache";
-import { evaluateProfitability } from "@/lib/strategy-validation";
+import { assessScannerData, finalizeScannerRows, selectScannerValidation, summarizeScannerDiagnostics, type ScannerCandidateRow } from "@/lib/scanner-route";
+import { BACKTEST_CONFIG, DATA_WINDOWS, INTERVAL_MS, OPPORTUNITY_SCANNER_CONFIG, STRATEGY, SUPPORTED_SYMBOLS, TIMEFRAME_PLANS, isSupportedInterval, type SupportedInterval, type SupportedSymbol } from "@/lib/strategy-config";
+import { listCachedValidations, type CachedValidation } from "@/lib/validation-cache";
 
 type ScanTask = { symbol: SupportedSymbol; interval: SupportedInterval };
 type ScanRow = ScannerCandidateRow & { interval: SupportedInterval; candidate: null | { setup: SetupId; family: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> } };
@@ -16,14 +14,16 @@ type ScanRow = ScannerCandidateRow & { interval: SupportedInterval; candidate: n
 export async function GET(request: NextRequest) {
   const rate = consumeRateLimit(requestKey(request, "scanner"), 12, 60_000);
   if (!rate.allowed) return NextResponse.json({ error: "Too many scanner requests" }, { status: 429 });
-  const requested = (request.nextUrl.searchParams.get("intervals") || "5,15,60").split(",").filter(isSupportedInterval);
-  const intervals = requested.length ? [...new Set(requested)].slice(0, 3) : ["15" as const];
+  const requested = (request.nextUrl.searchParams.get("intervals") || OPPORTUNITY_SCANNER_CONFIG.defaultIntervals.join(",")).split(",").filter(isSupportedInterval);
+  const intervals = requested.length ? [...new Set(requested)].slice(0, OPPORTUNITY_SCANNER_CONFIG.maximumRequestedIntervals) : ["15" as const];
   const tasks: ScanTask[] = SUPPORTED_SYMBOLS.flatMap((symbol) => intervals.map((interval) => ({ symbol, interval })));
   try {
-    const rawRows = await mapConcurrent(tasks, 4, (task) => scanMarket(task, request.signal), request.signal);
+    const now = Date.now();
+    const validations = await listCachedValidations(now);
+    const rawRows = await mapConcurrent(tasks, OPPORTUNITY_SCANNER_CONFIG.concurrency, (task) => scanMarket(task, validations, now, request.signal), request.signal);
     const rows = finalizeScannerRows(rawRows);
     const diagnostics = summarizeScannerDiagnostics(rows);
-    return NextResponse.json({ generatedAt: Date.now(), intervals, rows, diagnostics }, {
+    return NextResponse.json({ generatedAt: Date.now(), scannerVersion: OPPORTUNITY_SCANNER_CONFIG.version, intervals, rows, diagnostics }, {
       headers: { "Cache-Control": "private, max-age=15, stale-while-revalidate=30" },
     });
   } catch (error) {
@@ -31,24 +31,57 @@ export async function GET(request: NextRequest) {
   }
 }
 
-async function scanMarket({ symbol, interval }: ScanTask, signal?: AbortSignal): Promise<ScanRow> {
+async function scanMarket({ symbol, interval }: ScanTask, validations: CachedValidation[], now: number, signal?: AbortSignal): Promise<ScanRow> {
   try {
     const [klineResult, tickerResult, mtf] = await Promise.all([
       fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=500`, 2, signal),
       fetchBybit(`tickers?category=linear&symbol=${symbol}`, 2, signal),
       loadScannerMultiTimeframe(symbol, interval, signal),
     ]);
-    const normalized = normalizeCandles(requireCandleList(klineResult, symbol) as Parameters<typeof normalizeCandles>[0], interval, Date.now(), true);
+    const normalized = normalizeCandles(requireCandleList(klineResult, symbol) as Parameters<typeof normalizeCandles>[0], interval, now, true);
     const ticker = requireTicker(tickerResult, symbol);
-    if (normalized.candles.length < 60 || normalized.gaps > 0 || normalized.invalid > 0) throw new Error("Insufficient scanner data");
+    const last = normalized.candles.at(-1);
+    const data = assessScannerData({
+      candleCount: normalized.candles.length,
+      minimumCandles: OPPORTUNITY_SCANNER_CONFIG.minimumClosedCandles,
+      duplicates: normalized.duplicates,
+      invalid: normalized.invalid,
+      gaps: normalized.gaps,
+      latestOpenTime: last?.t,
+      intervalMs: INTERVAL_MS[interval],
+      now,
+      maximumAgeIntervals: OPPORTUNITY_SCANNER_CONFIG.maximumClosedCandleAgeIntervals,
+    });
+    if (data.status !== "LIVE") {
+      const range = normalized.candles.slice(-48);
+      return {
+        symbol,
+        interval,
+        price: Number(ticker.lastPrice),
+        regime: normalized.candles.length >= OPPORTUNITY_SCANNER_CONFIG.minimumClosedCandles ? classifyRegime(normalized.candles) : "UNCERTAIN",
+        lower: range.length ? Math.min(...range.map((candle) => candle.l)) : undefined,
+        upper: range.length ? Math.max(...range.map((candle) => candle.h)) : undefined,
+        candidate: null,
+        dataStatus: data.status,
+        dataReason: data.reason,
+        dataAgeMs: data.ageMs,
+        liveAllowed: false,
+        closedThrough: data.latestClosedAt ?? undefined,
+        error: null,
+      };
+    }
     const candidate = detectCandidate(normalized.candles);
-    const last = normalized.candles.at(-1)!;
     const range = normalized.candles.slice(-48);
-    const cached = await getCachedValidation(validationCacheKey(symbol, interval, DATA_WINDOWS.backtestMin));
-    const cachedDecision = cached ? evaluateProfitability(cached.result, Date.now(), (await listCachedValidations()).filter((item) => item !== cached).map((item) => item.result)) : null;
+    const cached = selectScannerValidation(validations, {
+      symbol, interval, candles: DATA_WINDOWS.backtestMin,
+      strategyVersion: STRATEGY.version,
+      parameterVersion: STRATEGY.parameterVersion,
+      backtestVersion: BACKTEST_CONFIG.version,
+    });
+    const cachedDecision = cached?.decision ?? null;
     const setupDecision = candidate ? cachedDecision?.setupEligibility[candidate.setup] : null;
     return {
-      symbol, interval, price: Number(ticker.lastPrice || last.c), regime: candidate?.regime ?? classifyRegime(normalized.candles),
+      symbol, interval, price: Number(ticker.lastPrice), regime: candidate?.regime ?? classifyRegime(normalized.candles),
       lower: Math.min(...range.map((candle) => candle.l)), upper: Math.max(...range.map((candle) => candle.h)),
       candidate: candidate ? { setup: candidate.setup, family: candidate.strategy.family, direction: candidate.direction, accepted: candidate.accepted, score: candidate.score, riskReward: candidate.riskReward, rejectionReasons: candidate.rejectionReasons, stages: candidate.stages } : null,
       validationStatus: setupDecision?.status ?? (candidate ? "NOT_VALIDATED" : cachedDecision?.status ?? "NOT_VALIDATED"),
@@ -68,12 +101,17 @@ async function scanMarket({ symbol, interval }: ScanTask, signal?: AbortSignal):
       profitabilityAllowed: setupDecision?.liveAllowed === true,
       riskStatus: "ACCOUNT_CONTEXT_REQUIRED",
       riskReasons: ["Scanner has no authenticated real account snapshot; use the independent Risk Engine before publication"],
+      dataStatus: data.status,
+      dataReason: data.reason,
+      dataAgeMs: data.ageMs,
       liveAllowed: false,
-      closedThrough: last.t,
+      closedThrough: data.latestClosedAt ?? undefined,
       error: null,
     };
   } catch (error) {
-    return { symbol, interval, error: safeMessage(error, "Data unavailable"), candidate: null, liveAllowed: false };
+    console.error("[api/scanner] market failed", { symbol, interval, error: error instanceof Error ? error.message : String(error) });
+    const reason = safeMessage(error, "Data unavailable");
+    return { symbol, interval, error: reason, dataStatus: "UNAVAILABLE", dataReason: reason, candidate: null, liveAllowed: false };
   }
 }
 

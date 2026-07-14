@@ -11,6 +11,7 @@ import type { DegradationReport, PaperQualification, PaperTrade } from "@/lib/pa
 import type { StrategyLifecycleDecision, StrategyLifecycleStatus } from "@/lib/strategy-lifecycle";
 import type { JournalSyncState } from "@/lib/journal-client";
 import { deriveDataHealthRows, formatAge, getMarketSourceTimestamp, type CacheHealthSnapshot } from "@/lib/data-health";
+import type { ScannerCandidateRow, ScannerDiagnostics } from "@/lib/scanner-route";
 export type { SignalStatus } from "@/lib/signal-store";
 
 export type SignalRecord = {
@@ -83,8 +84,9 @@ type HistoricalSignalEvidence = {
 
 type ScannerPayload = {
   generatedAt: number;
-  diagnostics: Record<string, number>;
-  rows: Array<{ symbol: string; interval: string; price?: number; regime?: string; lower?: number; upper?: number; candidate: { setup: SetupId; family?: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[] } | null; validationStatus?: string; validationFailedGates?: string[]; historical?: { trades: number; expectancyR: number; profitFactor: number; maxDrawdownR: number; expectancyCiLow: number; expectancyCiHigh: number; checkedAt: number }; mtfStatus?: string; mtfReasons?: string[]; riskStatus?: string; status?: string; rejectionReasons?: string[]; liveAllowed: boolean; closedThrough?: number; error?: string | null }>;
+  scannerVersion: string;
+  diagnostics: ScannerDiagnostics;
+  rows: ScannerCandidateRow[];
 };
 
 export function ScannerView({ onOpen }: { onOpen: () => void }) {
@@ -105,15 +107,27 @@ export function ScannerView({ onOpen }: { onOpen: () => void }) {
   }, [refresh]);
   return (
     <section className="feature-view">
-      <div className="view-heading"><div><small>MULTI-MARKET SCANNER</small><h2>Explainable opportunities</h2><p>8 Bybit USDT perpetuals × 5m / 15m / 1h. Closed-candle confirmation, MTF alignment and setup-specific evidence remain separate fail-closed gates.</p></div><div><button onClick={() => setRefresh((value) => value + 1)}>REFRESH</button> <button onClick={onOpen}>OPEN CHART</button></div></div>
+      <div className="view-heading"><div><small>MULTI-MARKET SCANNER · {payload?.scannerVersion ?? "LOADING"}</small><h2>Explainable opportunities</h2><p>8 Bybit USDT perpetuals × 5m / 15m / 1h. Data, closed-candle formation, MTF confirmation and setup-specific evidence are separate fail-closed states.</p></div><div><button type="button" onClick={() => setRefresh((value) => value + 1)}>REFRESH</button> <button type="button" onClick={onOpen}>OPEN CHART</button></div></div>
+      {error && <p className="scanner-error" role="alert">{error}</p>}
       {payload && <div className="stat-grid stat-grid-extended">{Object.entries(payload.diagnostics).map(([name, value]) => <div className="stat-card" key={name}><small>{name.replace(/([A-Z])/g, " $1").toUpperCase()}</small><b>{value}</b></div>)}</div>}
       <div className="data-table">
-        <div className="table-row table-head"><span>MARKET / TF</span><span>PRICE</span><span>REGIME*</span><span>LOWER LIQ*</span><span>UPPER LIQ*</span><span>SCENARIO / VALIDATION*</span><span>STATUS*</span></div>
-        {payload?.rows.length ? payload.rows.map((row) => <div className="table-row" key={`${row.symbol}:${row.interval}`} title={(row.rejectionReasons?.length ? row.rejectionReasons : ["No supported formation on the latest closed candle"]).join(" · ")}>
-          <strong>{row.symbol} · {row.interval}m</strong><b>{row.price ? formatPrice(row.price) : "—"}</b><span>{row.regime ?? "DATA UNAVAILABLE"}</span><span>{row.lower ? formatPrice(row.lower) : "—"}</span><span>{row.upper ? formatPrice(row.upper) : "—"}</span><em>{row.candidate?.family ?? row.candidate?.setup ?? "NO SETUP"} · MTF {row.mtfStatus ?? "n/a"} · {row.validationStatus ?? "NOT VALIDATED"} · RISK {row.riskStatus ?? "NOT EVALUATED"}{row.candidate ? ` · ${row.candidate.riskReward.toFixed(1)}R` : ""}{row.historical ? ` · OOS ${row.historical.trades} / ${row.historical.expectancyR.toFixed(2)}R / PF ${row.historical.profitFactor.toFixed(2)} / DD ${row.historical.maxDrawdownR.toFixed(1)}R` : " · no historical sample"}</em><strong className={row.liveAllowed ? "green" : "purple"}>{row.status ?? (row.error ? "DATA UNAVAILABLE" : "FILTERED")}</strong>
+        <div className="table-row table-head scanner-table-row"><span>MARKET / TF</span><span>PRICE</span><span>DATA*</span><span>REGIME*</span><span>RANGE*</span><span>SETUP / EVIDENCE*</span><span>OUTCOME*</span></div>
+        {payload?.rows.length ? payload.rows.map((row) => <div className="table-row scanner-table-row" key={`${row.symbol}:${row.interval}`} aria-label={`${row.symbol} ${row.interval} minute scanner result`}>
+          <strong>{row.symbol} · {row.interval}m</strong>
+          <b>{row.price !== undefined ? formatPrice(row.price) : "—"}</b>
+          <span className={`scanner-data scanner-data-${(row.dataStatus ?? "UNAVAILABLE").toLowerCase()}`}>{row.dataStatus ?? "UNAVAILABLE"}<small>{row.closedThrough ? `closed ${formatAge(Math.max(0, payload.generatedAt - row.closedThrough))} ago` : "no closed timestamp"}</small></span>
+          <span>{row.regime ?? "UNAVAILABLE"}</span>
+          <span>{row.lower !== undefined && row.upper !== undefined ? `${formatPrice(row.lower)} — ${formatPrice(row.upper)}` : "—"}</span>
+          <em className="scanner-evidence">
+            <b>{row.candidate?.family ?? row.candidate?.setup ?? "NO VALID SETUP"} · {row.formationStatus ?? "DATA_UNAVAILABLE"}</b>
+            <span>MTF {row.mtfStatus ?? "n/a"} · {row.validationStatus ?? "NOT_VALIDATED"} · RISK {row.riskStatus ?? "NOT_EVALUATED"}{row.candidate ? ` · ${row.candidate.riskReward.toFixed(1)}R` : ""}</span>
+            <span>{row.historical ? `OOS ${row.historical.trades} · ${row.historical.expectancyR.toFixed(2)}R · PF ${row.historical.profitFactor.toFixed(2)} · DD ${row.historical.maxDrawdownR.toFixed(1)}R · CI ${row.historical.expectancyCiLow.toFixed(2)}…${row.historical.expectancyCiHigh.toFixed(2)}R · ${new Date(row.historical.checkedAt).toLocaleDateString("ru-RU")}` : "No setup-specific historical sample"}</span>
+            <small className="scanner-rejections">{row.rejections?.length ? row.rejections.map((item) => `${item.code}: ${item.reason}`).join(" · ") : "All scanner rejection gates passed"}</small>
+          </em>
+          <strong className={row.liveAllowed ? "green" : row.status === "REJECTED" || row.status === "DATA_UNAVAILABLE" ? "red" : "purple"}>{row.formationStatus ?? "DATA_UNAVAILABLE"}<small>{row.status ?? "DATA_UNAVAILABLE"}</small></strong>
         </div>) : <EmptyState text={error || "Scanning validated Bybit closed candles…"} />}
       </div>
-      <p className="method-note">* Calculated from closed candles. Hover a row for exact rejection reasons. OI, funding, order book and trade flow remain context unless a versioned strategy explicitly declares them; score is not a calibrated probability.</p>
+      <p className="method-note">* Calculated from closed candles. Every rejection category is shown in the row; filters are never relaxed to increase signal count. OI remains context unless a versioned strategy explicitly declares it, so weak OI is emitted only for such a strategy. Score is not a calibrated probability. Generated {payload ? new Date(payload.generatedAt).toLocaleString("ru-RU") : "—"}.</p>
     </section>
   );
 }
