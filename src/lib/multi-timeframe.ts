@@ -47,11 +47,6 @@ export function buildMultiTimeframeAnalysis(
   const confirmation = raw.find((item) => item.role === "confirmation");
   const directional = context.map((item) => item.direction).filter((item) => item !== "range");
   const contextDirection: TimeframeDirection = directional.length ? directional[0] : "range";
-  const conflict = directional.some((item) => item !== contextDirection) ||
-    (setup.direction !== "range" && contextDirection !== "range" && setup.direction !== contextDirection);
-  const aligned = !conflict && setup.direction !== "range" &&
-    (contextDirection === "range" || setup.direction === contextDirection) &&
-    (!confirmation || confirmation.direction === "range" || confirmation.direction === setup.direction);
   const candidate = detectCandidate(datasets.get(plan.setup) || []);
   const setupExpectedDirection = candidate?.direction === "LONG"
     ? "bullish"
@@ -60,6 +55,10 @@ export function buildMultiTimeframeAnalysis(
       : setup.direction !== "range"
         ? setup.direction
         : null;
+  const conflict = setupExpectedDirection
+    ? directional.some((item) => item !== setupExpectedDirection) || Boolean(confirmation && confirmation.direction !== "range" && confirmation.direction !== setupExpectedDirection)
+    : directional.some((item) => item !== contextDirection) || (setup.direction !== "range" && contextDirection !== "range" && setup.direction !== contextDirection);
+  const aligned = Boolean(setupExpectedDirection && !conflict);
   const summaries = raw.map((summary): TimeframeSummary => {
     const agreement: TimeframeAgreement = !setupExpectedDirection || summary.direction === "range"
       ? "neutral"

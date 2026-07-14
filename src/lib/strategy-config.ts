@@ -67,8 +67,8 @@ export const TIMEFRAME_PLANS: Record<SupportedInterval, TimeframePlan> = {
 };
 
 export const STRATEGY = {
-  version: "2.1.0",
-  parameterVersion: "2026-07-14-data-parity-v4",
+  version: "2.2.0",
+  parameterVersion: "2026-07-14-phase5-strategy-v1",
   historyWindow: 30,
   regimeWindow: 50,
   atrPeriod: 14,
@@ -79,6 +79,10 @@ export const STRATEGY = {
   retestVolumeRatio: 0.9,
   pullbackVolumeRatio: 0.85,
   pullbackAtrTolerance: 0.35,
+  rangeReversionVolumeRatio: 0.8,
+  rangeBoundaryAtrTolerance: 0.35,
+  rangeMinimumAtrWidth: 2,
+  rangeMaximumAtrWidth: 12,
   minAtrPercent: 0.12,
   maxAtrPercent: 4,
   targetR: 2,

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { atr, detectCandidate, ema, evaluateCriticalMarketHealth, materializeExecutionPlan, normalizeCandles, type Candle, type RawCandle } from "../src/lib/market.ts";
+import { atr, detectCandidate, ema, evaluateCriticalMarketHealth, materializeExecutionPlan, normalizeCandles, SETUP_IDS, STRATEGY_CATALOG, type Candle, type RawCandle } from "../src/lib/market.ts";
 import { calculateFundingCostR, calculateMetrics, calculateRobustness, resolveTrade, runAdvancedBacktest, type BacktestTrade } from "../src/lib/backtest-engine.ts";
 import { fetchBybit, requireCandleList, requireList, requireOpenInterest, requireTicker } from "../src/lib/bybit-client.ts";
 import { reconcileSignals, type StoredSignal } from "../src/lib/signal-store.ts";
@@ -21,6 +21,7 @@ import { parseBybitStreamMessage } from "../src/lib/bybit-stream.ts";
 import { mergeMarketSnapshots } from "../src/lib/market-state.ts";
 import { validateHistoryCacheEntry } from "../src/lib/history-cache.ts";
 import { analyzeMarketRegime } from "../src/lib/market-regime.ts";
+import { buildMarketFeatures } from "../src/lib/feature-engine.ts";
 import type { Market } from "../src/lib/market.ts";
 
 const step = 900_000;
@@ -226,6 +227,47 @@ test("liquidity reclaim and momentum breakout detectors use only data through th
   assert.equal(detectCandidate(breakout, index)?.setup, "MOMENTUM_BREAKOUT_LONG");
 });
 
+test("strategy catalogue defines every mandatory explainability field for every setup", () => {
+  assert.deepEqual(Object.keys(STRATEGY_CATALOG).sort(), [...SETUP_IDS].sort());
+  for (const setup of SETUP_IDS) {
+    const definition = STRATEGY_CATALOG[setup];
+    assert.equal(definition.direction, setup.endsWith("LONG") ? "LONG" : "SHORT");
+    assert.ok(definition.allowedRegimes.length > 0);
+    for (const field of ["family", "formation", "confirmation", "invalidation", "entry", "stop", "target", "acceptance", "rejection"] as const)
+      assert.ok(definition[field].length > 10, `${setup} must define ${field}`);
+    assert.ok(definition.expirationCandles > 0);
+    assert.ok(definition.minimumRiskReward >= 1);
+    assert.ok(definition.dataSources.includes("validated closed OHLCV candles"));
+  }
+});
+
+test("range mean reversion is symmetric, confirmed on a closed candle and cannot see future edits", () => {
+  const makeRange = () => Array.from({ length: 90 }, (_, index): Candle => {
+    const center = 100 + Math.sin(index / 3) * 0.35;
+    return { t: index * step, o: center - 0.03, h: center + 0.18, l: center - 0.18, c: center + 0.03, v: 100 };
+  });
+  const index = 70;
+  const long = makeRange();
+  const longFeatures = buildMarketFeatures(long);
+  longFeatures.regime[index] = "RANGE";
+  const longLow = Math.min(...long.slice(index - 30, index).map((candle) => candle.l));
+  const longAtr = longFeatures.atr[index];
+  long[index] = { ...long[index], o: longLow + longAtr * 0.2, l: longLow + longAtr * 0.05, h: longLow + longAtr * 0.8, c: longLow + longAtr * 0.65, v: 100 };
+  const beforeFutureEdit = detectCandidate(long, index, longFeatures);
+  assert.equal(beforeFutureEdit?.setup, "RANGE_MEAN_REVERSION_LONG");
+  assert.equal(beforeFutureEdit?.strategy.family, "range mean reversion");
+  long[index + 1] = { ...long[index + 1], o: 1, h: 10_000, l: 1, c: 9_000, v: 1_000_000 };
+  assert.deepEqual(detectCandidate(long, index, longFeatures), beforeFutureEdit);
+
+  const short = makeRange();
+  const shortFeatures = buildMarketFeatures(short);
+  shortFeatures.regime[index] = "RANGE";
+  const shortHigh = Math.max(...short.slice(index - 30, index).map((candle) => candle.h));
+  const shortAtr = shortFeatures.atr[index];
+  short[index] = { ...short[index], o: shortHigh - shortAtr * 0.2, h: shortHigh - shortAtr * 0.05, l: shortHigh - shortAtr * 0.8, c: shortHigh - shortAtr * 0.65, v: 100 };
+  assert.equal(detectCandidate(short, index, shortFeatures)?.setup, "RANGE_MEAN_REVERSION_SHORT");
+});
+
 test("same-candle stop and target resolves conservatively as stop and includes costs", () => {
   const result = resolveTrade([{ t: 1, o: 100, h: 103, l: 98, c: 102, v: 1 }], 100, 99, 102, 0.2);
   assert.deepEqual(result, { resultR: -1.2, outcome: "STOP", exitIndex: 0 });
@@ -291,7 +333,7 @@ test("expectancy, profit factor and drawdown are numerically correct", () => {
 
 test("backtest exposes immutable 60/20/20 partitions and walk-forward folds", () => {
   const result = runAdvancedBacktest("BTCUSDT", "15", baseCandles(600));
-  assert.deepEqual(result.methodology, { trainPercent: 60, validationPercent: 20, testPercent: 20, strategyVersion: "2.1.0", parameterVersion: "2026-07-14-data-parity-v4" });
+  assert.deepEqual(result.methodology, { trainPercent: 60, validationPercent: 20, testPercent: 20, strategyVersion: "2.2.0", parameterVersion: "2026-07-14-phase5-strategy-v1" });
   assert.equal(result.validation.from, 360 * step);
   assert.equal(result.outOfSample.from, 480 * step);
   assert.equal(result.walkForward.length, 3);
@@ -798,7 +840,10 @@ test("scanner helper finalizes non-candidate rows and blocks live eligibility on
     },
   ]);
   assert.equal(rows[0].liveAllowed, false);
+  assert.equal(rows[0].status, "FILTERED");
+  assert.ok(rows[0].rejectionReasons?.some((reason) => reason.startsWith("HTF conflict:")));
   assert.equal(rows[1].mtfStatus, "mixed");
+  assert.equal(rows[1].status, "NO_SETUP");
   assert.ok(rows[1].mtfReasons?.some((reason) => reason.includes("No supported formation")));
 });
 
@@ -872,8 +917,9 @@ test("scanner diagnostics summarize unavailable data, filters and live-eligible 
   assert.equal(diagnostics.poorRiskReward, 1);
   assert.equal(diagnostics.weakVolume, 1);
   assert.equal(diagnostics.excessiveVolatility, 1);
+  assert.equal(diagnostics.negativeOosExpectancy, 1);
   assert.equal(diagnostics.backtestRejected, 1);
-  assert.equal(diagnostics.profitabilityFiltered, 1);
+  assert.equal(diagnostics.profitabilityFiltered, 0);
   assert.equal(diagnostics.liveEligible, 1);
 });
 

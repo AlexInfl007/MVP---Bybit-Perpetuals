@@ -11,7 +11,7 @@ import { listCachedValidations } from "@/lib/validation-cache";
 import { evaluateProfitability } from "@/lib/strategy-validation";
 
 type ScanTask = { symbol: SupportedSymbol; interval: SupportedInterval };
-type ScanRow = ScannerCandidateRow & { interval: SupportedInterval; candidate: null | { setup: SetupId; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> } };
+type ScanRow = ScannerCandidateRow & { interval: SupportedInterval; candidate: null | { setup: SetupId; family: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> } };
 
 export async function GET(request: NextRequest) {
   const rate = consumeRateLimit(requestKey(request, "scanner"), 12, 60_000);
@@ -50,10 +50,20 @@ async function scanMarket({ symbol, interval }: ScanTask, signal?: AbortSignal):
     return {
       symbol, interval, price: Number(ticker.lastPrice || last.c), regime: candidate?.regime ?? classifyRegime(normalized.candles),
       lower: Math.min(...range.map((candle) => candle.l)), upper: Math.max(...range.map((candle) => candle.h)),
-      candidate: candidate ? { setup: candidate.setup, direction: candidate.direction, accepted: candidate.accepted, score: candidate.score, riskReward: candidate.riskReward, rejectionReasons: candidate.rejectionReasons, stages: candidate.stages } : null,
+      candidate: candidate ? { setup: candidate.setup, family: candidate.strategy.family, direction: candidate.direction, accepted: candidate.accepted, score: candidate.score, riskReward: candidate.riskReward, rejectionReasons: candidate.rejectionReasons, stages: candidate.stages } : null,
       validationStatus: setupDecision?.status ?? (candidate ? "NOT_VALIDATED" : cachedDecision?.status ?? "NOT_VALIDATED"),
       validationFailedGates: setupDecision?.gates.filter((gate) => !gate.passed).map((gate) => gate.gate) ?? [],
+      historical: setupDecision ? {
+        trades: setupDecision.metrics.outOfSample.trades,
+        expectancyR: setupDecision.metrics.outOfSample.expectancyR,
+        profitFactor: setupDecision.metrics.outOfSample.profitFactor,
+        maxDrawdownR: setupDecision.metrics.outOfSample.maxDrawdownR,
+        expectancyCiLow: setupDecision.metrics.outOfSample.expectancyCiLow,
+        expectancyCiHigh: setupDecision.metrics.outOfSample.expectancyCiHigh,
+        checkedAt: cachedDecision!.checkedAt,
+      } : undefined,
       mtfStatus: mtf.alignment,
+      mtfAllowed: mtf.allowed,
       mtfReasons: mtf.reasons,
       liveAllowed: setupDecision?.liveAllowed === true,
       closedThrough: last.t,

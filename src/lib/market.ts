@@ -63,9 +63,53 @@ export const SETUP_IDS = [
   "BREAKOUT_RETEST_SHORT",
   "TREND_PULLBACK_LONG",
   "TREND_PULLBACK_SHORT",
+  "RANGE_MEAN_REVERSION_LONG",
+  "RANGE_MEAN_REVERSION_SHORT",
 ] as const;
 export type SetupId = (typeof SETUP_IDS)[number];
 export type TradeDirection = "LONG" | "SHORT";
+export type StrategyDefinition = {
+  family: string;
+  direction: TradeDirection;
+  allowedRegimes: readonly MarketRegime[];
+  formation: string;
+  confirmation: string;
+  invalidation: string;
+  entry: string;
+  stop: string;
+  target: string;
+  expirationCandles: number;
+  minimumRiskReward: number;
+  dataSources: readonly string[];
+  acceptance: string;
+  rejection: string;
+};
+
+const strategyDefinition = (direction: TradeDirection, family: string, allowedRegimes: readonly MarketRegime[], formation: string, confirmation: string): StrategyDefinition => ({
+  family, direction, allowedRegimes, formation, confirmation,
+  invalidation: direction === "LONG" ? "Closed price reaches or crosses the fixed stop below the confirming structure" : "Closed price reaches or crosses the fixed stop above the confirming structure",
+  entry: "Close of the completed confirming candle; execution drift is capped by the shared execution plan",
+  stop: direction === "LONG" ? "Below the confirming low or the configured ATR distance, whichever is farther" : "Above the confirming high or the configured ATR distance, whichever is farther",
+  target: `Fixed ${STRATEGY.targetR}R objective from executable entry and immutable stop`,
+  expirationCandles: STRATEGY.maxHoldingCandles,
+  minimumRiskReward: STRATEGY.minRiskReward,
+  dataSources: ["validated closed OHLCV candles"],
+  acceptance: "Formation, confirmation, volume, regime, volatility, score and risk/reward gates all pass",
+  rejection: "Any failed gate is retained verbatim; filters are never relaxed to increase signal count",
+});
+
+export const STRATEGY_CATALOG: Record<SetupId, StrategyDefinition> = {
+  LIQUIDITY_RECLAIM_LONG: strategyDefinition("LONG", "liquidity sweep + reclaim", ["TREND_UP", "VOLATILITY_EXPANSION", "RANGE"], "Price sweeps the prior-window low", "The same completed candle closes bullish back above the swept low with relative volume"),
+  LIQUIDITY_RECLAIM_SHORT: strategyDefinition("SHORT", "liquidity sweep + reclaim", ["TREND_DOWN", "VOLATILITY_EXPANSION", "RANGE"], "Price sweeps the prior-window high", "The same completed candle closes bearish back below the swept high with relative volume"),
+  MOMENTUM_BREAKOUT_LONG: strategyDefinition("LONG", "breakout + confirmation", ["TREND_UP", "VOLATILITY_EXPANSION"], "Price challenges the prior-window high", "A completed bullish candle closes above the high with breakout relative volume"),
+  MOMENTUM_BREAKDOWN_SHORT: strategyDefinition("SHORT", "breakout + confirmation", ["TREND_DOWN", "VOLATILITY_EXPANSION"], "Price challenges the prior-window low", "A completed bearish candle closes below the low with breakout relative volume"),
+  BREAKOUT_RETEST_LONG: strategyDefinition("LONG", "breakout + retest", ["TREND_UP", "VOLATILITY_EXPANSION"], "A completed candle broke the prior-window high within the recent retest window", "The current completed bullish candle tests and reclaims the broken high"),
+  BREAKOUT_RETEST_SHORT: strategyDefinition("SHORT", "breakout + retest", ["TREND_DOWN", "VOLATILITY_EXPANSION"], "A completed candle broke the prior-window low within the recent retest window", "The current completed bearish candle tests and rejects the broken low"),
+  TREND_PULLBACK_LONG: strategyDefinition("LONG", "trend pullback", ["TREND_UP"], "Price pulls back into the fast-EMA/ATR reaction area in an uptrend", "A completed bullish candle closes back above the fast EMA with relative volume"),
+  TREND_PULLBACK_SHORT: strategyDefinition("SHORT", "trend pullback", ["TREND_DOWN"], "Price pulls back into the fast-EMA/ATR reaction area in a downtrend", "A completed bearish candle closes back below the fast EMA with relative volume"),
+  RANGE_MEAN_REVERSION_LONG: strategyDefinition("LONG", "range mean reversion", ["RANGE"], "Price tests the lower boundary of a statistically bounded prior range without sweeping it", "A completed bullish candle rejects the boundary and closes inward with relative volume"),
+  RANGE_MEAN_REVERSION_SHORT: strategyDefinition("SHORT", "range mean reversion", ["RANGE"], "Price tests the upper boundary of a statistically bounded prior range without sweeping it", "A completed bearish candle rejects the boundary and closes inward with relative volume"),
+};
 export type PipelineStage = { stage: string; passed: boolean; reason: string };
 export type Candidate = {
   setup: SetupId;
@@ -80,6 +124,7 @@ export type Candidate = {
   riskReward: number;
   regime: MarketRegime;
   stages: PipelineStage[];
+  strategy: StrategyDefinition;
 };
 
 export type ExecutionPlan = {
@@ -216,7 +261,11 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1, s
   const breakoutRetestShort = Boolean(priorBearBreakout && signal.h >= priorBearBreakout.referenceLow - currentAtr * 0.25 && signal.c < priorBearBreakout.referenceLow && signal.c < signal.o && volumeRatio >= STRATEGY.retestVolumeRatio);
   const pullbackLong = regime === "TREND_UP" && signal.l <= fast[index] + currentAtr * STRATEGY.pullbackAtrTolerance && signal.c > fast[index] && signal.c > signal.o && volumeRatio >= STRATEGY.pullbackVolumeRatio;
   const pullbackShort = regime === "TREND_DOWN" && signal.h >= fast[index] - currentAtr * STRATEGY.pullbackAtrTolerance && signal.c < fast[index] && signal.c < signal.o && volumeRatio >= STRATEGY.pullbackVolumeRatio;
-  if (!reclaimLong && !reclaimShort && !breakoutLong && !breakdownShort && !breakoutRetestLong && !breakoutRetestShort && !pullbackLong && !pullbackShort) return null;
+  const rangeWidthAtr = currentAtr > 0 ? (priorHigh - priorLow) / currentAtr : Number.POSITIVE_INFINITY;
+  const boundedRange = regime === "RANGE" && rangeWidthAtr >= STRATEGY.rangeMinimumAtrWidth && rangeWidthAtr <= STRATEGY.rangeMaximumAtrWidth;
+  const rangeLong = boundedRange && signal.l >= priorLow && signal.l <= priorLow + currentAtr * STRATEGY.rangeBoundaryAtrTolerance && signal.c > signal.o && signal.c > priorLow + currentAtr * STRATEGY.rangeBoundaryAtrTolerance && volumeRatio >= STRATEGY.rangeReversionVolumeRatio;
+  const rangeShort = boundedRange && signal.h <= priorHigh && signal.h >= priorHigh - currentAtr * STRATEGY.rangeBoundaryAtrTolerance && signal.c < signal.o && signal.c < priorHigh - currentAtr * STRATEGY.rangeBoundaryAtrTolerance && volumeRatio >= STRATEGY.rangeReversionVolumeRatio;
+  if (!reclaimLong && !reclaimShort && !breakoutLong && !breakdownShort && !breakoutRetestLong && !breakoutRetestShort && !pullbackLong && !pullbackShort && !rangeLong && !rangeShort) return null;
   const setup: SetupId = reclaimLong ? "LIQUIDITY_RECLAIM_LONG"
     : reclaimShort ? "LIQUIDITY_RECLAIM_SHORT"
       : breakoutLong ? "MOMENTUM_BREAKOUT_LONG"
@@ -224,7 +273,9 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1, s
           : breakoutRetestLong ? "BREAKOUT_RETEST_LONG"
             : breakoutRetestShort ? "BREAKOUT_RETEST_SHORT"
               : pullbackLong ? "TREND_PULLBACK_LONG"
-                : "TREND_PULLBACK_SHORT";
+                : pullbackShort ? "TREND_PULLBACK_SHORT"
+                  : rangeLong ? "RANGE_MEAN_REVERSION_LONG"
+                    : "RANGE_MEAN_REVERSION_SHORT";
   const direction: TradeDirection = setup.endsWith("LONG") ? "LONG" : "SHORT";
   const trendAligned = direction === "LONG"
     ? fast[index] > slow[index] && slow[index] > slow[index - 5]
@@ -232,9 +283,9 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1, s
   const reclaim = reclaimLong || reclaimShort;
   const retest = breakoutRetestLong || breakoutRetestShort;
   const pullback = pullbackLong || pullbackShort;
-  const regimeAllowed = direction === "LONG"
-    ? regime === "TREND_UP" || regime === "VOLATILITY_EXPANSION" || (reclaim && regime === "RANGE")
-    : regime === "TREND_DOWN" || regime === "VOLATILITY_EXPANSION" || (reclaim && regime === "RANGE");
+  const rangeReversion = rangeLong || rangeShort;
+  const definition = STRATEGY_CATALOG[setup];
+  const regimeAllowed = definition.allowedRegimes.includes(regime);
   const volatilityAllowed = atrPercent >= STRATEGY.minAtrPercent && atrPercent <= STRATEGY.maxAtrPercent;
   const entry = signal.c;
   const stop = direction === "LONG"
@@ -249,16 +300,19 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1, s
       ? `Sweep and reclaim of the prior ${direction === "LONG" ? "low" : "high"}`
       : retest ? `${direction === "LONG" ? "Bullish" : "Bearish"} breakout followed by a closed retest of the broken level`
         : pullback ? `Trend-aligned pullback into the fast EMA/ATR reaction area`
-          : `Close ${direction === "LONG" ? "above prior high" : "below prior low"} with volume` },
-    { stage: "volume", passed: volumeRatio >= (reclaim ? STRATEGY.minVolumeRatio : retest ? STRATEGY.retestVolumeRatio : pullback ? STRATEGY.pullbackVolumeRatio : STRATEGY.breakoutVolumeRatio), reason: `Volume ${volumeRatio.toFixed(2)}×` },
+          : rangeReversion ? `${direction === "LONG" ? "Lower" : "Upper"} range boundary rejected on the completed candle`
+            : `Close ${direction === "LONG" ? "above prior high" : "below prior low"} with volume` },
+    { stage: "confirmation", passed: true, reason: definition.confirmation },
+    { stage: "volume", passed: volumeRatio >= (reclaim ? STRATEGY.minVolumeRatio : retest ? STRATEGY.retestVolumeRatio : pullback ? STRATEGY.pullbackVolumeRatio : rangeReversion ? STRATEGY.rangeReversionVolumeRatio : STRATEGY.breakoutVolumeRatio), reason: `Volume ${volumeRatio.toFixed(2)}×` },
     { stage: "regime", passed: regimeAllowed, reason: `${regime}${trendAligned ? " · trend aligned" : ""}` },
     { stage: "volatility", passed: volatilityAllowed, reason: `ATR ${atrPercent.toFixed(2)}%` },
-    { stage: "risk", passed: riskAllowed, reason: risk > 0 ? `Risk ${(risk / entry * 100).toFixed(2)}% · ${riskReward.toFixed(1)}R` : "Invalid stop distance" },
+    { stage: "risk-reward", passed: riskAllowed, reason: risk > 0 ? `Risk ${(risk / entry * 100).toFixed(2)}% · ${riskReward.toFixed(1)}R` : "Invalid stop distance" },
   ];
   const rejectionReasons = stages.filter((item) => !item.passed).map((item) => `${item.stage}: ${item.reason}`);
   const reasons = stages.filter((item) => item.passed).map((item) => item.reason);
-  const score = Math.min(92, 45 + stages.filter((item) => item.passed).length * 9 + (trendAligned ? 5 : 0));
-  return { setup, direction, accepted: rejectionReasons.length === 0 && score >= STRATEGY.liveQualityThreshold, reasons, rejectionReasons, score, entry, stop, target, riskReward, regime, stages };
+  const scoreStages = stages.filter((item) => item.stage !== "confirmation");
+  const score = Math.min(92, 45 + scoreStages.filter((item) => item.passed).length * 9 + (trendAligned ? 5 : 0));
+  return { setup, direction, accepted: rejectionReasons.length === 0 && score >= STRATEGY.liveQualityThreshold, reasons, rejectionReasons, score, entry, stop, target, riskReward, regime, stages, strategy: definition };
 }
 
 export function materializeExecutionPlan(candidate: Candidate, executableEntry: number): ExecutionPlan | null {

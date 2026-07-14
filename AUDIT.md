@@ -1,5 +1,24 @@
 # Technical audit and implementation report
 
+## Phase 5 pre-fix audit — 2026-07-14
+
+- The shared strategy engine covered four symmetric families (liquidity reclaim, confirmed breakout, breakout retest and trend pullback), but their required regime, formation, confirmation, invalidation, entry, stop, target, expiration, minimum R/R and data contracts were implicit in one detector rather than exposed as a complete versioned catalogue.
+- The existing families were trend/expansion-heavy. A distinct range strategy was absent; adding several failed-breakout/squeeze/exhaustion variants would substantially overlap liquidity reclaim without phase-6 evidence, so phase 5 is limited to one independent symmetric range mean-reversion family.
+- Scanner rows exposed a candidate and validation label, but did not expose a stable candidate status, composed rejection reasons or setup-specific historical statistics. A technically rejected candidate could also retain `liveAllowed=true` if cached validation passed, because finalization only vetoed an explicit MTF conflict.
+- Scanner diagnostics did not distinguish low sample, negative OOS expectancy, excessive drawdown and unstable parameters. `weakOiConfirmation` was present but could never be incremented because OI is contextual rather than a causal input to the shared live/backtest strategy detector.
+- Phase 5 changes are restricted to the strategy catalogue/detector, scanner contract/presentation and causal regression tests. No OOS, walk-forward, stress, profitability/risk, paper-trading or persistence implementation from phases 6–9 is included.
+
+### Phase 5 outcome
+
+- Strategy version `2.2.0` exposes a complete typed catalogue for ten symmetric setup IDs across five independent families. Every entry declares regime, formation, closed-candle confirmation, invalidation, entry, stop, target, expiration, minimum R/R, source data and acceptance/rejection semantics.
+- A distinct long/short range mean-reversion family tests a bounded prior range and inward rejection without duplicating the existing sweep-and-reclaim rule. Failed breakout, squeeze, OI continuation and exhaustion variants were deliberately not added because they either overlap existing rules or lack shared historical inputs.
+- Multi-timeframe alignment now evaluates the detected candidate direction, so a valid range setup can be confirmed by neutral context rather than being structurally vetoed merely because the setup timeframe is ranging.
+- Scanner finalization is fail-closed: data, candidate quality, MTF permission and setup-specific validation must all pass. Rows expose stable statuses, composed rejection reasons and available OOS sample/expectancy/profit-factor/drawdown/confidence evidence.
+- Diagnostics now distinguish low sample, negative OOS evidence, drawdown and parameter/evidence instability. OI remains explicitly contextual for the current catalogue and cannot silently unlock or reject a setup.
+- The parameter version changed to `2026-07-14-phase5-strategy-v1`; prior cached results cannot authorize the modified catalogue. Phase 5 does not recompute or claim phase-6 validation, so new-version strategies remain filtered until later independent evidence exists.
+- Deterministic coverage increased from 49 to 51 tests, including catalogue completeness and symmetric/no-look-ahead range fixtures.
+- `npm run check` passed ESLint, TypeScript, all 51 tests and the production build. A real 8-market 15m scanner request returned eight valid rows, zero source failures and zero live-eligible signals; every current row was honestly classified `NO_SETUP` with one explicit no-formation reason.
+
 ## Phase 4 pre-fix audit — 2026-07-14
 
 - Market structure labelled HH/HL/LH/LL across the historical window, but BOS, CHoCH and failed breakouts were evaluated almost exclusively against the latest candle. Earlier confirmed breaks were therefore absent from the explanation timeline.

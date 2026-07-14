@@ -64,7 +64,7 @@ type HistoricalSignalEvidence = {
 type ScannerPayload = {
   generatedAt: number;
   diagnostics: Record<string, number>;
-  rows: Array<{ symbol: string; interval: string; price?: number; regime?: string; lower?: number; upper?: number; candidate: { setup: SetupId; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[] } | null; validationStatus?: string; validationFailedGates?: string[]; mtfStatus?: string; mtfReasons?: string[]; liveAllowed: boolean; closedThrough?: number; error?: string | null }>;
+  rows: Array<{ symbol: string; interval: string; price?: number; regime?: string; lower?: number; upper?: number; candidate: { setup: SetupId; family?: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[] } | null; validationStatus?: string; validationFailedGates?: string[]; historical?: { trades: number; expectancyR: number; profitFactor: number; maxDrawdownR: number; expectancyCiLow: number; expectancyCiHigh: number; checkedAt: number }; mtfStatus?: string; mtfReasons?: string[]; status?: string; rejectionReasons?: string[]; liveAllowed: boolean; closedThrough?: number; error?: string | null }>;
 };
 
 export function ScannerView({ onOpen }: { onOpen: () => void }) {
@@ -85,15 +85,15 @@ export function ScannerView({ onOpen }: { onOpen: () => void }) {
   }, [refresh]);
   return (
     <section className="feature-view">
-      <div className="view-heading"><div><small>MULTI-MARKET SCANNER</small><h2>Liquidity opportunities</h2><p>8 Bybit USDT perpetuals × 5m / 15m / 1h. A candidate is not live-eligible until cached profitability evidence passes.</p></div><div><button onClick={() => setRefresh((value) => value + 1)}>REFRESH</button> <button onClick={onOpen}>OPEN CHART</button></div></div>
+      <div className="view-heading"><div><small>MULTI-MARKET SCANNER</small><h2>Explainable opportunities</h2><p>8 Bybit USDT perpetuals × 5m / 15m / 1h. Closed-candle confirmation, MTF alignment and setup-specific evidence remain separate fail-closed gates.</p></div><div><button onClick={() => setRefresh((value) => value + 1)}>REFRESH</button> <button onClick={onOpen}>OPEN CHART</button></div></div>
       {payload && <div className="stat-grid stat-grid-extended">{Object.entries(payload.diagnostics).map(([name, value]) => <div className="stat-card" key={name}><small>{name.replace(/([A-Z])/g, " $1").toUpperCase()}</small><b>{value}</b></div>)}</div>}
       <div className="data-table">
         <div className="table-row table-head"><span>MARKET / TF</span><span>PRICE</span><span>REGIME*</span><span>LOWER LIQ*</span><span>UPPER LIQ*</span><span>SCENARIO / VALIDATION*</span><span>STATUS*</span></div>
-        {payload?.rows.length ? payload.rows.map((row) => <div className="table-row" key={`${row.symbol}:${row.interval}`} title={[...(row.candidate?.rejectionReasons ?? []), ...(row.validationFailedGates ?? []), ...(row.mtfReasons ?? []), row.error].filter(Boolean).join(" · ") || "No supported formation on the latest closed candle"}>
-          <strong>{row.symbol} · {row.interval}m</strong><b>{row.price ? formatPrice(row.price) : "—"}</b><span>{row.regime ?? "DATA UNAVAILABLE"}</span><span>{row.lower ? formatPrice(row.lower) : "—"}</span><span>{row.upper ? formatPrice(row.upper) : "—"}</span><em>{row.candidate?.setup ?? "NO CANDIDATE"} · MTF {row.mtfStatus ?? "n/a"} · {row.validationStatus ?? "NOT VALIDATED"}{row.candidate ? ` · ${row.candidate.riskReward.toFixed(1)}R` : ""}</em><strong className={row.liveAllowed ? "green" : "purple"}>{row.error ? "DATA ERROR" : row.liveAllowed ? "ELIGIBLE" : "FILTERED"}</strong>
+        {payload?.rows.length ? payload.rows.map((row) => <div className="table-row" key={`${row.symbol}:${row.interval}`} title={(row.rejectionReasons?.length ? row.rejectionReasons : ["No supported formation on the latest closed candle"]).join(" · ")}>
+          <strong>{row.symbol} · {row.interval}m</strong><b>{row.price ? formatPrice(row.price) : "—"}</b><span>{row.regime ?? "DATA UNAVAILABLE"}</span><span>{row.lower ? formatPrice(row.lower) : "—"}</span><span>{row.upper ? formatPrice(row.upper) : "—"}</span><em>{row.candidate?.family ?? row.candidate?.setup ?? "NO SETUP"} · MTF {row.mtfStatus ?? "n/a"} · {row.validationStatus ?? "NOT VALIDATED"}{row.candidate ? ` · ${row.candidate.riskReward.toFixed(1)}R` : ""}{row.historical ? ` · OOS ${row.historical.trades} / ${row.historical.expectancyR.toFixed(2)}R / PF ${row.historical.profitFactor.toFixed(2)} / DD ${row.historical.maxDrawdownR.toFixed(1)}R` : " · no historical sample"}</em><strong className={row.liveAllowed ? "green" : "purple"}>{row.status ?? (row.error ? "DATA UNAVAILABLE" : "FILTERED")}</strong>
         </div>) : <EmptyState text={error || "Scanning validated Bybit closed candles…"} />}
       </div>
-      <p className="method-note">* Calculated from closed candles; order book, OI, funding and trade flow are context, not fabricated inputs. Score is not a calibrated probability.</p>
+      <p className="method-note">* Calculated from closed candles. Hover a row for exact rejection reasons. OI, funding, order book and trade flow remain context unless a versioned strategy explicitly declares them; score is not a calibrated probability.</p>
     </section>
   );
 }

@@ -11,9 +11,10 @@
 - Live publication is closed by default and requires an automatic, versioned 15,000-candle validation result for the exact symbol/timeframe.
 - Every validation, untouched OOS, confidence-interval, profit-factor, drawdown, walk-forward, period-stability, profit-concentration, cost-stress and sensitivity gate must pass.
 - Those gates are evaluated independently for every setup ID; a profitable aggregate or another setup can never unlock an unproven setup.
+- Strategy `2.2.0` contains ten symmetric setup IDs across five non-duplicate families: liquidity reclaim, confirmed breakout/breakdown, breakout retest, trend pullback and range mean reversion. The typed catalogue documents every rule and expiration contract.
 - Validation also requires complete timestamped Bybit funding-rate and mark-price coverage plus a configurable train→validation→test expectancy-degradation ceiling.
-- Long and short liquidity-reclaim and momentum-break strategies share one executable-entry plan in live and backtest code.
-- `GET /api/scanner?intervals=5,15,60` scans 8 active Bybit USDT perpetuals with bounded concurrency and reports candidate rejection counts.
+- All long/short strategies share one closed-candle detector and executable-entry plan in live and backtest code.
+- `GET /api/scanner?intervals=5,15,60` scans 8 active Bybit USDT perpetuals with bounded concurrency and reports candidate/confirmation/filter statuses, exact rejection reasons and available setup-specific historical statistics.
 - `GET /api/validation?symbol=BTCUSDT&interval=15` returns compact cached evidence; `GET /api/backtest?...&candles=15000|30000|50000` returns the full report.
 - `GET /api/history?symbol=BTCUSDT&interval=15&purpose=backtest&limit=15000` returns configurable closed-candle history; repeated requests reuse the incremental server cache.
 - `GET /api/validation/matrix` exposes cross-market coverage and `/api/validation/recompute` performs the protected scheduled refresh configured in `vercel.json`.
@@ -24,11 +25,11 @@ Local cache persistence uses the writable `.data` directory and falls back to pr
 
 Backtest funding uses the public Bybit V5 funding-history endpoint and the official hourly mark-price kline open at every settlement timestamp. Longs pay positive rates and shorts receive them; negative rates reverse that sign. Missing rate or mark-price coverage blocks validation. Positions still open at a partition boundary are force-closed at the last available close, reported as terminal time exits and never silently discarded.
 
-The verified funding-correct BTCUSDT 15m run over 15,000 closed candles returned `OOS_FAILED` (160 untouched-test trades, -0.556R expectancy, 0.395 profit factor). All eight setup IDs are independently ineligible, so live signals remain disabled. This result is evidence for the tested version and period, not a claim about future performance.
+The prior funding-correct BTCUSDT 15m run over 15,000 closed candles returned `OOS_FAILED` (160 untouched-test trades, -0.556R expectancy, 0.395 profit factor) for strategy `2.1.0`. Phase 5 changed the catalogue and parameter version, so that evidence is retained as historical truth but cannot authorize `2.2.0`; all current setup IDs remain filtered pending later independent validation.
 
 The feature engine precomputes EMA, ATR and causal regime arrays once and reuses them across train/validation/test, walk-forward folds, sensitivity scenarios and setup-level reports. A deterministic 50,000-candle full-engine benchmark completed in 1.758 seconds with 1,369 trades; a cold real 50,000-candle Bybit request remained network-bound and exceeded a 180-second client timeout, so large production recomputations belong in background jobs while the browser continues to render only its bounded lazy-loaded window.
 
-Аналитический MVP для публичных данных Bybit USDT Perpetuals. Терминал показывает реальные market data, ищет два объяснимых closed-candle setup и проверяет ту же торговую логику на хронологическом backtest. Это исследовательский инструмент, а не торговая рекомендация и не гарантия результата.
+Аналитический MVP для публичных данных Bybit USDT Perpetuals. Терминал показывает реальные market data, ищет ограниченный набор объяснимых closed-candle setup и проверяет ту же торговую логику на хронологическом backtest. Это исследовательский инструмент, а не торговая рекомендация и не гарантия результата.
 
 ## Быстрый запуск
 
@@ -62,10 +63,9 @@ WebSocket: ticker, order book snapshot/delta и текущая kline. Он ис�
 
 ## Стратегии и режимы
 
-- `LIQUIDITY_RECLAIM_LONG`: sweep ниже 30-candle low, возврат и close выше уровня, растущий объём.
-- `MOMENTUM_BREAKOUT_LONG`: close выше 30-candle high с подтверждённым объёмом.
+Версионированный `STRATEGY_CATALOG` описывает пять симметричных семейств: liquidity sweep + reclaim, breakout + confirmation, breakout + retest, trend pullback и range mean reversion. Для каждого setup явно заданы допустимый режим, formation, подтверждение закрытой свечой, invalidation, entry, stop, target, expiration, minimum R/R, используемые данные и причины принятия/отказа.
 
-Pipeline проверяет formation, volume, regime, ATR и risk/reward. Режимы: восходящий/нисходящий тренд, range, low/high volatility, volatility expansion и uncertain. Score — объяснимый индекс совпадения правил, **не калиброванная вероятность**.
+Pipeline проверяет formation, confirmation, volume, regime, ATR и risk/reward. Режимы: восходящий/нисходящий тренд, range, low/high volatility, volatility expansion и uncertain. Score — объяснимый индекс совпадения правил, **не калиброванная вероятность**. OI, funding, order book и trade flow остаются контекстом и не подменяют отсутствующее правило стратегии.
 
 ## Backtest methodology
 
@@ -74,7 +74,7 @@ Pipeline проверяет formation, volume, regime, ATR и risk/reward. Ре�
 - Stop по signal low и ATR, target 2R, максимум 12 свечей.
 - Если stop и target затронуты одной свечой, первым считается stop.
 - Round trip включает 6 bps fee, 2 bps slippage и 1 bps half-spread на сторону.
-- Funding пока не включён: требуется точное сопоставление funding timestamps с holding interval.
+- Funding учитывается только при полном timestamp-aligned покрытии funding-rate и mark-price history; неполнота блокирует validation.
 - Хронологическое разбиение: 60% train, 20% validation, 20% untouched test.
 - Дополнительно выполняются три expanding-window walk-forward fold.
 - Отчёт содержит expectancy, profit factor, net R, drawdown, win/loss и breakdown по setup/regime.
