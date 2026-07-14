@@ -1,5 +1,28 @@
 # Technical audit and implementation report
 
+## Phase 6 pre-fix audit — 2026-07-14
+
+- The chronological 60/20/20 split, next-candle entry, immutable stop, stop-first ambiguity policy, funding alignment and three expanding walk-forward folds already existed, but backtest evaluation still set `multiTimeframeIncluded=false`. Historical signals therefore did not reproduce the live context/confirmation veto.
+- The metrics contract omitted gross pre-cost return, total costs, median trade, payoff/recovery factors, consecutive losses, exposure, profitable weeks/months and explicit applicability of risk-adjusted ratios. Monetary output could not be stated honestly without a risk amount, so results need an explicit normalized risk-unit basis rather than fabricated account currency.
+- Stress coverage combined all execution costs into one 1.5× scenario. It did not independently test fees 1.5×/2×, slippage 1.5×/2×, worst allowed entry, adverse funding or a combined adverse scenario, and stress results were mixed with target sensitivity.
+- Walk-forward folds were chronological and parameter-static, but the report did not expose aggregate fold stability or prove that fold/test boundaries and MTF observations were causally closed at each decision timestamp.
+- Phase 6 is limited to historical MTF parity, backtest metrics, OOS/walk-forward/stress evidence and deterministic/runtime verification. Profitability Filter/Risk Engine, paper trading, UI/persistence and deployment work from phases 7–9 are excluded.
+
+### Phase 6 outcome
+
+- Backtest methodology is versioned independently as `2026-07-14-phase6-v1`. Validation-cache keys include this version, so older setup-only evidence cannot authorize the MTF-aware engine.
+- Historical MTF datasets are loaded for every configured context/confirmation timeframe. At each signal timestamp the engine binary-selects only candles whose close was already available, applies the same directional conflict semantics as live analysis, counts insufficient/conflicting candidates and claims parity only when the full tested window is covered.
+- The immutable trade journal now separates gross result, fees, spread, slippage, signed funding and net result. Metrics include gross/net expectancy and profit, costs, median/average trade, payoff/recovery, consecutive losses, exposure and profitable weeks/months. Monetary figures use exactly one normalized `RISK_UNIT`; account-currency PnL is not fabricated before the phase-7 risk model exists.
+- Sharpe and Sortino are reported only as non-annualized per-trade descriptive ratios after 30 trades. Calmar remains `null` because a capital/time return series is unavailable; the API states this applicability limit explicitly.
+- Untouched-test stress is predeclared and separate from target sensitivity: fees 1.5×/2×, slippage 1.5×/2×, one-candle latency, worst permitted entry, adverse funding 2× and a combined adverse scenario. Any required stress failure marks robustness unstable and fails the validation `stress-suite` gate.
+- Three expanding chronological walk-forward folds retain fixed parameters. The report exposes each fold plus aggregate fold trades/expectancy, and methodology records `FIXED_BEFORE_UNTOUCHED_TEST`.
+- Deterministic coverage increased from 51 to 54 tests. New fixtures prove future OOS edits cannot change train, future HTF edits cannot change an earlier MTF decision, complete MTF coverage is required, cost components reconcile exactly, and all mandatory stress scenarios are emitted.
+- `npm run check` passed ESLint, TypeScript, all 54 tests and the production build. A real 500-candle smoke test had complete MTF/funding data but only one OOS trade (`-0.815R`), correctly returning `INSUFFICIENT_SAMPLE` and `liveAllowed=false`.
+- The real BTCUSDT 15m / 15,000-candle run covered 45,080 5m, 3,830 1h and 1,018 4h candles plus 469 funding observations. MTF evaluated 1,356 candidates and rejected 969. Train was 233 trades at `-0.383R`, validation 80 at `-0.462R`, and untouched OOS 74 at `-0.431R`, profit factor `0.487`, drawdown `33.21R`, median `-0.969R` and net `-31.91R`.
+- OOS gross expectancy before costs was `+0.060R`, but `36.34R` of aggregate execution/funding costs destroyed it. No week (0/5), month (0/2) or walk-forward fold (0/3) was profitable; maximum consecutive losses were 7 and exposure was 17.07%.
+- All nine reported scenarios were negative: base `-0.431R`, fees 2× `-0.757R`, slippage 2× `-0.540R`, one-candle latency `-0.422R`, worst allowed entry `-0.606R`, adverse funding 2× `-0.435R`, and combined adverse `-1.089R`. Status is `OOS_FAILED`; no strategy passed.
+- OOS setup results: trend-pullback long 22 trades / `-0.371R`, momentum breakdown short 18 / `-0.378R`, momentum breakout long 13 / `-0.661R`, trend-pullback short 16 / `-0.377R`, breakout-retest short 2 / `-0.936R`, breakout-retest long 3 / `-0.153R`. Both liquidity-reclaim and range-mean-reversion directions had zero OOS trades after causal MTF filtering and remain unvalidated.
+
 ## Phase 5 pre-fix audit — 2026-07-14
 
 - The shared strategy engine covered four symmetric families (liquidity reclaim, confirmed breakout, breakout retest and trend pullback), but their required regime, formation, confirmation, invalidation, entry, stop, target, expiration, minimum R/R and data contracts were implicit in one detector rather than exposed as a complete versioned catalogue.

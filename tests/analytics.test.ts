@@ -7,6 +7,7 @@ import { reconcileSignals, type StoredSignal } from "../src/lib/signal-store.ts"
 import { assessHistoryQuality, resolveHistoryLimit, validateHistoryQuality } from "../src/lib/historical-data.ts";
 import { detectLiquidityLevels } from "../src/lib/liquidity-analysis.ts";
 import { buildMultiTimeframeAnalysis } from "../src/lib/multi-timeframe.ts";
+import { evaluateHistoricalMtf } from "../src/lib/historical-mtf.ts";
 import { DATA_WINDOWS } from "../src/lib/strategy-config.ts";
 import { evaluateProfitability } from "../src/lib/strategy-validation.ts";
 import { detectMarketStructure, explainMarket } from "../src/lib/market-explanation.ts";
@@ -329,16 +330,57 @@ test("expectancy, profit factor and drawdown are numerically correct", () => {
   assert.equal(result.profitFactor, 2);
   assert.equal(result.maxDrawdownR, 2);
   assert.equal(result.winRate, 50);
+  assert.equal(Number(result.grossExpectancyR.toFixed(2)), 0.6);
+  assert.equal(Number(result.grossProfitR.toFixed(2)), 4.2);
+  assert.equal(Number(result.grossLossR.toFixed(2)), 1.8);
+  assert.equal(result.totalCostsR, 0.4);
+  assert.equal(result.medianTradeR, 0.5);
+  assert.equal(result.payoffRatio, 2);
+  assert.equal(result.recoveryFactor, 1);
+  assert.equal(result.maxConsecutiveLosses, 2);
+  assert.equal(result.monetaryBasis.currency, "RISK_UNIT");
 });
 
 test("backtest exposes immutable 60/20/20 partitions and walk-forward folds", () => {
   const result = runAdvancedBacktest("BTCUSDT", "15", baseCandles(600));
-  assert.deepEqual(result.methodology, { trainPercent: 60, validationPercent: 20, testPercent: 20, strategyVersion: "2.2.0", parameterVersion: "2026-07-14-phase5-strategy-v1" });
+  assert.deepEqual(result.methodology, { trainPercent: 60, validationPercent: 20, testPercent: 20, strategyVersion: "2.2.0", parameterVersion: "2026-07-14-phase5-strategy-v1", backtestVersion: "2026-07-14-phase6-v1", parameterSelection: "FIXED_BEFORE_UNTOUCHED_TEST" });
   assert.equal(result.validation.from, 360 * step);
   assert.equal(result.outOfSample.from, 480 * step);
   assert.equal(result.walkForward.length, 3);
+  assert.equal(result.walkForwardSummary.folds, 3);
+  assert.deepEqual(result.stressTests.map((scenario) => scenario.scenario), ["base", "fees-1.5x", "fees-2x", "slippage-1.5x", "slippage-2x", "entry-delay-1-candle", "worst-allowed-entry", "adverse-funding-2x", "combined-adverse"]);
+  assert.deepEqual(result.robustness.sensitivity.map((scenario) => scenario.scenario), ["base", "target-1.75R", "target-2.25R"]);
+  assert.equal(result.assumptions.multiTimeframeIncluded, false);
   for (const trade of [...result.train.tradeLog, ...result.validation.tradeLog, ...result.outOfSample.tradeLog])
     assert.ok(trade.entryTime > trade.signalTime);
+});
+
+test("train partition cannot see edits made only inside untouched OOS", () => {
+  const candles = baseCandles(600);
+  const before = runAdvancedBacktest("BTCUSDT", "15", candles).train;
+  const edited = candles.map((candle) => ({ ...candle }));
+  edited[550] = { ...edited[550], o: 1, h: 10_000, l: 1, c: 9_000, v: 1_000_000 };
+  assert.deepEqual(runAdvancedBacktest("BTCUSDT", "15", edited).train, before);
+});
+
+test("backtest proves complete historical MTF coverage before claiming parity", () => {
+  const candles = baseCandles(600);
+  const lastDecision = candles.at(-1)!.t + step;
+  const context = (timeframeStep: number) => {
+    const start = -60 * timeframeStep;
+    const count = Math.ceil((lastDecision - start) / timeframeStep) + 1;
+    return Array.from({ length: count }, (_, index): Candle => {
+      const o = 100 + index * 0.02;
+      return { t: start + index * timeframeStep, o, h: o + 0.1, l: o - 0.1, c: o + 0.05, v: 100 };
+    });
+  };
+  const result = runAdvancedBacktest("BTCUSDT", "15", candles, { multiTimeframe: {
+    "240": context(14_400_000),
+    "60": context(3_600_000),
+    "5": context(300_000),
+  } });
+  assert.equal(result.assumptions.multiTimeframeIncluded, true);
+  assert.ok(result.assumptions.multiTimeframeEvaluatedCandidates >= result.assumptions.multiTimeframeRejectedCandidates);
 });
 
 test("positions still open at a segment boundary are force-closed and reported", () => {
@@ -352,6 +394,9 @@ test("positions still open at a segment boundary are force-closed and reported",
   assert.equal(result.outOfSample.terminal.truncatedHorizonExits, 1);
   assert.equal(result.outOfSample.tradeLog.at(-1)?.terminalAtSegmentEnd, true);
   assert.equal(result.outOfSample.tradeLog.at(-1)?.outcome, "TIME_EXIT");
+  const trade = result.outOfSample.tradeLog.at(-1)!;
+  assert.equal(Number(((trade.feeCostR ?? 0) + (trade.slippageCostR ?? 0) + (trade.spreadCostR ?? 0)).toFixed(12)), Number(trade.executionCostR.toFixed(12)));
+  assert.equal(Number(((trade.grossResultR ?? 0) - trade.costR).toFixed(12)), Number(trade.resultR.toFixed(12)));
 });
 
 test("history purposes enforce separate configurable client and backtest bounds", () => {
@@ -361,6 +406,7 @@ test("history purposes enforce separate configurable client and backtest bounds"
   assert.equal(resolveHistoryLimit("live-macro"), DATA_WINDOWS.liveMacro);
   assert.equal(resolveHistoryLimit("backtest"), 30_000);
   assert.equal(resolveHistoryLimit("backtest", 99_000), 50_000);
+  assert.equal(resolveHistoryLimit("backtest-context", 200_000), 150_000);
 });
 
 test("history quality blocks gaps in live analysis and incomplete backtest windows", () => {
@@ -461,6 +507,33 @@ test("multi-timeframe summaries explain per-timeframe agreement and conflict", (
   assert.match(contextSummary?.reason || "", /conflicts/);
 });
 
+test("historical MTF decisions use only candles closed by the signal decision time", () => {
+  const signalTime = 200 * 3_600_000;
+  const decisionTime = signalTime + step;
+  const trend = (timeframeStep: number, direction: "up" | "down") => Array.from({ length: 100 }, (_, index): Candle => {
+    const t = decisionTime - (100 - index) * timeframeStep;
+    const movement = index * 0.1 * (direction === "up" ? 1 : -1);
+    const o = 100 + movement;
+    return { t, o, h: o + 0.15, l: o - 0.15, c: o + (direction === "up" ? 0.08 : -0.08), v: 100 };
+  });
+  const datasets = {
+    "240": trend(14_400_000, "up"),
+    "60": trend(3_600_000, "up"),
+    "5": trend(300_000, "up"),
+  } as const;
+  const before = evaluateHistoricalMtf({ setupTimeframe: "15", signalTime, direction: "LONG", datasets });
+  assert.equal(before.complete, true);
+  assert.equal(before.allowed, true);
+  const future = { t: decisionTime + 14_400_000, o: 10_000, h: 10_001, l: 1, c: 2, v: 1_000_000 };
+  const edited = { ...datasets, "240": [...datasets["240"], future] };
+  assert.deepEqual(evaluateHistoricalMtf({ setupTimeframe: "15", signalTime, direction: "LONG", datasets: edited }), before);
+  const conflict = { ...datasets, "240": trend(14_400_000, "down") };
+  const rejected = evaluateHistoricalMtf({ setupTimeframe: "15", signalTime, direction: "LONG", datasets: conflict });
+  assert.equal(rejected.complete, true);
+  assert.equal(rejected.allowed, false);
+  assert.ok(rejected.reasons.some((reason) => reason.includes("against LONG")));
+});
+
 test("short setup detection and execution plan are symmetric and use an executable entry", () => {
   const candles = baseCandles();
   const index = 70;
@@ -490,18 +563,22 @@ test("profitability filter blocks weak evidence and admits only robust independe
   const weakDecision = evaluateProfitability(weak, 1);
   assert.equal(weakDecision.liveAllowed, false);
   assert.ok(weakDecision.gates.some((gate) => gate.gate === "live-backtest-parity" && !gate.passed));
+  assert.ok(weakDecision.gates.some((gate) => gate.gate === "stress-suite" && !gate.passed));
 
   const template: BacktestTrade = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, executionCostR: 0.1, fundingCostR: 0, fundingSettlements: 0, costR: 0.1, holdingCandles: 1, terminalAtSegmentEnd: false, resultR: 2, outcome: "TARGET" };
   const trades = Array.from({ length: 40 }, (_, index) => ({ ...template, signalTime: index * 3, resultR: index % 2 ? -0.5 : 2, outcome: index % 2 ? "STOP" as const : "TARGET" as const }));
   const metrics = calculateMetrics(trades);
   const segment = { ...metrics, from: 0, to: 100, tradeLog: trades, terminal: { forcedTimeExits: 0, truncatedHorizonExits: 0, openPositionsExcluded: 0 as const } };
   const sensitivity = Array.from({ length: 5 }, (_, index) => ({ scenario: `scenario-${index}`, trades: 40, expectancyR: 0.5, profitFactor: 2, maxDrawdownR: 3 }));
+  const stressTests = weak.stressTests.map((scenario) => ({ ...scenario, trades: 40, expectancyR: 0.5, profitFactor: 2, maxDrawdownR: 3, passed: true }));
   const setupBreakdown = { LIQUIDITY_RECLAIM_LONG: metrics };
   const robust = { ...weak, validation: segment, outOfSample: segment,
     assumptions: { ...weak.assumptions, fundingIncluded: true, fundingDataComplete: true, fundingRates: 10, fundingPages: 1, multiTimeframeIncluded: true },
     walkForward: [0, 1, 2].map((index) => ({ trainFrom: index, trainTo: index + 1, testFrom: index + 1, testTo: index + 2, train: segment, test: segment })),
-    robustness: { ...calculateRobustness(trades), sensitivity },
-    setupRobustness: { ...weak.setupRobustness, LIQUIDITY_RECLAIM_LONG: { ...calculateRobustness(trades), sensitivity } },
+    stressTests,
+    setupStressTests: { ...weak.setupStressTests, LIQUIDITY_RECLAIM_LONG: stressTests },
+    robustness: { ...calculateRobustness(trades), sensitivity, stressTests, unstable: false, instabilityReasons: [] },
+    setupRobustness: { ...weak.setupRobustness, LIQUIDITY_RECLAIM_LONG: { ...calculateRobustness(trades), sensitivity, stressTests, unstable: false, instabilityReasons: [] } },
     partitions: {
       train: { bySetup: setupBreakdown, byRegime: { TREND_UP: metrics }, byDirection: { LONG: metrics } },
       validation: { bySetup: setupBreakdown, byRegime: { TREND_UP: metrics }, byDirection: { LONG: metrics } },
@@ -527,6 +604,9 @@ test("profitability filter blocks weak evidence and admits only robust independe
   const mixedVersions = evaluateProfitability(robust, 2, [peers[0], { ...peers[1], methodology: { ...peers[1].methodology, parameterVersion: "stale-version" } }]);
   assert.equal(mixedVersions.liveAllowed, false);
   assert.equal(mixedVersions.crossMarket.results, 2);
+  const mixedBacktests = evaluateProfitability(robust, 2, [peers[0], { ...peers[1], methodology: { ...peers[1].methodology, backtestVersion: "stale-backtest" } }]);
+  assert.equal(mixedBacktests.liveAllowed, false);
+  assert.equal(mixedBacktests.crossMarket.results, 2);
   const degradedTrain = { ...metrics, expectancyR: 1.5 };
   const degraded = evaluateProfitability({ ...robust, train: { ...segment, expectancyR: 1.5 }, partitions: { ...robust.partitions, train: { ...robust.partitions.train, bySetup: { LIQUIDITY_RECLAIM_LONG: degradedTrain } } } }, 2, peers);
   assert.equal(degraded.liveAllowed, false);

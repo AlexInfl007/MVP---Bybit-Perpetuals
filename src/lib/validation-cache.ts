@@ -1,6 +1,6 @@
 import type { AdvancedBacktestResult } from "./backtest-engine.ts";
 import type { ProfitabilityDecision } from "./strategy-validation.ts";
-import { STRATEGY, VALIDATION_THRESHOLDS } from "./strategy-config.ts";
+import { BACKTEST_CONFIG, STRATEGY, VALIDATION_THRESHOLDS } from "./strategy-config.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -37,7 +37,7 @@ function hydrateDiskCache() {
 }
 
 export function validationCacheKey(symbol: string, interval: string, candles: number) {
-  return [symbol, interval, candles, STRATEGY.version, STRATEGY.parameterVersion].join(":");
+  return [symbol, interval, candles, STRATEGY.version, STRATEGY.parameterVersion, BACKTEST_CONFIG.version].join(":");
 }
 
 export function getCachedValidation(key: string, now = Date.now()) {

@@ -7,9 +7,9 @@
 - Phase 2 makes the data boundary fail closed: REST/WebSocket rows are validated per source and symbol, critical history must be aligned, fresh and continuous, and superseded requests cancel through remote pagination and cache writes.
 - REST and WebSocket state is selected per-source by timestamp and keeps the full 500-candle live analysis window. Historical endpoints expose explicit completeness/gap/duplicate/invalid/open-candle quality evidence.
 - Live and backtest share candidate and executable-plan code. Quotes beyond the original invalidation or more than `0.5R` from the planned entry are rejected; confirmed stops are not rewritten.
-- The current historical engine does not reproduce the live multi-timeframe veto. `live-backtest-parity` is therefore intentionally failed and live publication remains disabled until historical MTF parity is implemented and independently validated.
+- Backtest `2026-07-14-phase6-v1` reproduces the live multi-timeframe directional veto with causally closed HTF/LTF candles and refuses to claim parity when any required historical window is incomplete.
 - Live publication is closed by default and requires an automatic, versioned 15,000-candle validation result for the exact symbol/timeframe.
-- Every validation, untouched OOS, confidence-interval, profit-factor, drawdown, walk-forward, period-stability, profit-concentration, cost-stress and sensitivity gate must pass.
+- Every validation, untouched OOS, confidence-interval, profit-factor, drawdown, walk-forward, period-stability, profit-concentration, full stress-suite and sensitivity gate must pass.
 - Those gates are evaluated independently for every setup ID; a profitable aggregate or another setup can never unlock an unproven setup.
 - Strategy `2.2.0` contains ten symmetric setup IDs across five non-duplicate families: liquidity reclaim, confirmed breakout/breakdown, breakout retest, trend pullback and range mean reversion. The typed catalogue documents every rule and expiration contract.
 - Validation also requires complete timestamped Bybit funding-rate and mark-price coverage plus a configurable train→validation→test expectancy-degradation ceiling.
@@ -25,7 +25,7 @@ Local cache persistence uses the writable `.data` directory and falls back to pr
 
 Backtest funding uses the public Bybit V5 funding-history endpoint and the official hourly mark-price kline open at every settlement timestamp. Longs pay positive rates and shorts receive them; negative rates reverse that sign. Missing rate or mark-price coverage blocks validation. Positions still open at a partition boundary are force-closed at the last available close, reported as terminal time exits and never silently discarded.
 
-The prior funding-correct BTCUSDT 15m run over 15,000 closed candles returned `OOS_FAILED` (160 untouched-test trades, -0.556R expectancy, 0.395 profit factor) for strategy `2.1.0`. Phase 5 changed the catalogue and parameter version, so that evidence is retained as historical truth but cannot authorize `2.2.0`; all current setup IDs remain filtered pending later independent validation.
+The phase-6 BTCUSDT 15m run over 15,000 closed candles returned `OOS_FAILED`: 74 untouched-test trades, `-0.431R` net expectancy, `0.487` profit factor and `33.21R` drawdown. Gross expectancy was `+0.060R`, but `36.34R` of execution/funding costs produced `-31.91R` net. All nine stress scenarios and all three walk-forward folds were negative, so every setup remains filtered.
 
 The feature engine precomputes EMA, ATR and causal regime arrays once and reuses them across train/validation/test, walk-forward folds, sensitivity scenarios and setup-level reports. A deterministic 50,000-candle full-engine benchmark completed in 1.758 seconds with 1,369 trades; a cold real 50,000-candle Bybit request remained network-bound and exceeded a 180-second client timeout, so large production recomputations belong in background jobs while the browser continues to render only its bounded lazy-loaded window.
 
@@ -70,6 +70,7 @@ Pipeline проверяет formation, confirmation, volume, regime, ATR и risk
 ## Backtest methodology
 
 - Единственный детектор setup для live и history.
+- Исторический MTF-veto использует только HTF/LTF-свечи, закрытые к timestamp решения; неполное покрытие блокирует parity.
 - Сигнал после close; модельный вход — следующий candle open.
 - Stop по signal low и ATR, target 2R, максимум 12 свечей.
 - Если stop и target затронуты одной свечой, первым считается stop.
@@ -77,7 +78,9 @@ Pipeline проверяет formation, confirmation, volume, regime, ATR и risk
 - Funding учитывается только при полном timestamp-aligned покрытии funding-rate и mark-price history; неполнота блокирует validation.
 - Хронологическое разбиение: 60% train, 20% validation, 20% untouched test.
 - Дополнительно выполняются три expanding-window walk-forward fold.
-- Отчёт содержит expectancy, profit factor, net R, drawdown, win/loss и breakdown по setup/regime.
+- Обязательный stress suite отдельно проверяет fees 1.5×/2×, slippage 1.5×/2×, latency, worst allowed entry, adverse funding и combined adverse.
+- Отчёт содержит gross/net expectancy и profit, costs, median/average trade, payoff/recovery, drawdown, consecutive losses, exposure, profitable weeks/months, CI и breakdown по setup/regime/direction.
+- Денежные показатели нормализованы на одну `RISK_UNIT`; фактический account-currency PnL не заявляется без заданного капитала и риска.
 
 Параметры фиксированы до просмотра untouched test. Отрицательные или недостаточные результаты показываются как `REJECT`/`INSUFFICIENT_SAMPLE`, а не скрываются. Репозиторий не содержит подобранного «лучшего периода».
 

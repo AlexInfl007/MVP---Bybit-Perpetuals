@@ -38,11 +38,14 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       symbol, interval, strategyVersion: result.methodology.strategyVersion,
       parameterVersion: result.methodology.parameterVersion,
+      backtestVersion: result.methodology.backtestVersion,
       calculatedAt, decision,
       evidence: {
         candles: result.candles, from: result.from, to: result.to, train: result.train,
         validation: result.validation, outOfSample: result.outOfSample, assumptions: result.assumptions,
-        walkForward: result.walkForward, robustness: result.robustness, bySetup: result.partitions.outOfSample.bySetup,
+        walkForward: result.walkForward, walkForwardSummary: result.walkForwardSummary,
+        robustness: result.robustness, stressTests: result.stressTests, setupStressTests: result.setupStressTests,
+        bySetup: result.partitions.outOfSample.bySetup,
         byRegime: result.partitions.outOfSample.byRegime, byDirection: result.partitions.outOfSample.byDirection,
       },
     }, { headers: { "Cache-Control": "private, max-age=30" } });

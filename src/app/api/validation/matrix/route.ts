@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
-import { STRATEGY, VALIDATION_THRESHOLDS } from "@/lib/strategy-config";
+import { BACKTEST_CONFIG, STRATEGY, VALIDATION_THRESHOLDS } from "@/lib/strategy-config";
 import { evaluateProfitability } from "@/lib/strategy-validation";
 import { getValidationCacheStats, listCachedValidations } from "@/lib/validation-cache";
 
 export async function GET() {
   const cached = listCachedValidations().filter((item) =>
     item.result.methodology.strategyVersion === STRATEGY.version &&
-    item.result.methodology.parameterVersion === STRATEGY.parameterVersion);
+    item.result.methodology.parameterVersion === STRATEGY.parameterVersion &&
+    item.result.methodology.backtestVersion === BACKTEST_CONFIG.version);
   const rows = cached.map((item) => {
     const peers = cached.filter((peer) => peer !== item).map((peer) => peer.result);
     const decision = evaluateProfitability(item.result, Date.now(), peers);
@@ -15,6 +16,7 @@ export async function GET() {
       interval: item.result.interval,
       strategyVersion: item.result.methodology.strategyVersion,
       parameterVersion: item.result.methodology.parameterVersion,
+      backtestVersion: item.result.methodology.backtestVersion,
       calculatedAt: item.calculatedAt,
       status: decision.status,
       liveAllowed: decision.liveAllowed,

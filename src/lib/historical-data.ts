@@ -8,7 +8,7 @@ import {
   type SupportedSymbol,
 } from "./strategy-config.ts";
 
-export type HistoryPurpose = "visible" | "live-local" | "live-medium" | "live-macro" | "backtest";
+export type HistoryPurpose = "visible" | "live-local" | "live-medium" | "live-macro" | "backtest" | "backtest-context";
 
 export type HistoryResult = {
   candles: Candle[];
@@ -28,11 +28,12 @@ const purposeLimit: Record<HistoryPurpose, number> = {
   "live-medium": DATA_WINDOWS.liveMedium,
   "live-macro": DATA_WINDOWS.liveMacro,
   backtest: DATA_WINDOWS.backtestDefault,
+  "backtest-context": DATA_WINDOWS.backtestDefault,
 };
 
 export function resolveHistoryLimit(purpose: HistoryPurpose, requested?: number) {
   const fallback = purposeLimit[purpose];
-  const maximum = purpose === "backtest" ? DATA_WINDOWS.backtestMax :
+  const maximum = purpose === "backtest-context" ? DATA_WINDOWS.backtestContextMax : purpose === "backtest" ? DATA_WINDOWS.backtestMax :
     purpose === "visible" ? DATA_WINDOWS.visiblePage : DATA_WINDOWS.liveMacro;
   return Math.max(1, Math.min(Math.floor(requested || fallback), maximum));
 }
@@ -117,7 +118,7 @@ export async function fetchHistoricalCandles({
     if (mergedRows.has(candle.t)) cacheOverlaps += 1;
     mergedRows.set(candle.t, candle);
   }
-  const merged = [...mergedRows.values()].sort((a, b) => a.t - b.t).slice(-DATA_WINDOWS.backtestMax);
+  const merged = [...mergedRows.values()].sort((a, b) => a.t - b.t).slice(-Math.max(DATA_WINDOWS.backtestMax, DATA_WINDOWS.backtestContextMax));
   signal?.throwIfAborted();
   const stored = setHistoryCache(symbol, interval, merged);
   const normalized = merged
@@ -160,6 +161,6 @@ export function assessHistoryQuality(candles: Candle[], step: number, target: nu
 export function validateHistoryQuality(purpose: HistoryPurpose, loaded: number, target: number, quality: HistoryResult["quality"]) {
   if (purpose !== "visible" && (quality.gaps > 0 || quality.invalid > 0))
     throw new Error(`History gap or invalid data: ${quality.gaps} gaps, ${quality.invalid} invalid rows`);
-  if (purpose === "backtest" && loaded < target)
+  if ((purpose === "backtest" || purpose === "backtest-context") && loaded < target)
     throw new Error(`Incomplete history: ${loaded}/${target} closed candles`);
 }

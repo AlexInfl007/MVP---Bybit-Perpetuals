@@ -36,7 +36,8 @@ export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt 
   const matrix = [result, ...peerResults.filter((peer) =>
     (peer.symbol !== result.symbol || peer.interval !== result.interval) &&
     peer.methodology.strategyVersion === result.methodology.strategyVersion &&
-    peer.methodology.parameterVersion === result.methodology.parameterVersion)];
+    peer.methodology.parameterVersion === result.methodology.parameterVersion &&
+    peer.methodology.backtestVersion === result.methodology.backtestVersion)];
   const symbols = new Set(matrix.map((item) => item.symbol)).size;
   const timeframes = new Set(matrix.map((item) => item.interval)).size;
   const positiveMarkets = matrix.filter((item) => item.outOfSample.expectancyR > 0 && item.outOfSample.profitFactor >= VALIDATION_THRESHOLDS.minimumProfitFactor).length;
@@ -45,6 +46,7 @@ export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt 
   const validationToTestDrop = result.validation.expectancyR - independent.expectancyR;
   const trainToTestDrop = result.train.expectancyR - independent.expectancyR;
   const maximumDegradation = Math.max(0, trainToValidationDrop, validationToTestDrop, trainToTestDrop);
+  const requiredStress = result.stressTests?.filter((scenario) => scenario.category !== "baseline") ?? [];
   const gates: ValidationGate[] = [
     { gate: "validation-sample", passed: result.validation.trades >= VALIDATION_THRESHOLDS.minimumValidationTrades, reason: `${result.validation.trades}/${VALIDATION_THRESHOLDS.minimumValidationTrades} validation trades` },
     { gate: "test-sample", passed: independent.trades >= VALIDATION_THRESHOLDS.minimumTestTrades, reason: `${independent.trades}/${VALIDATION_THRESHOLDS.minimumTestTrades} untouched-test trades` },
@@ -59,6 +61,7 @@ export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt 
     { gate: "period-stability", passed: result.robustness.positivePeriodRatio >= VALIDATION_THRESHOLDS.minimumPositivePeriodRatio, reason: `${(result.robustness.positivePeriodRatio * 100).toFixed(0)}% positive independent periods` },
     { gate: "profit-concentration", passed: result.robustness.topThreeProfitConcentration <= VALIDATION_THRESHOLDS.maximumTopThreeProfitConcentration, reason: `${(result.robustness.topThreeProfitConcentration * 100).toFixed(0)}% of gross wins from top three trades` },
     { gate: "cost-stress", passed: !VALIDATION_THRESHOLDS.requirePositiveStressedCosts || result.robustness.stressedCostExpectancyR > 0, reason: `${result.robustness.stressedCostExpectancyR.toFixed(3)}R expectancy at 1.5× costs` },
+    { gate: "stress-suite", passed: requiredStress.length >= 8 && requiredStress.every((scenario) => scenario.passed) && !result.robustness.unstable, reason: `${requiredStress.filter((scenario) => scenario.passed).length}/${requiredStress.length} required adverse scenarios passed; unstable=${result.robustness.unstable}` },
     { gate: "sensitivity", passed: sensitivityRatio >= VALIDATION_THRESHOLDS.minimumPositiveSensitivityRatio, reason: `${positiveSensitivity}/${result.robustness.sensitivity.length} execution/target sensitivity scenarios positive` },
     { gate: "cross-symbol-coverage", passed: symbols >= VALIDATION_THRESHOLDS.minimumCrossSymbolResults, reason: `${symbols}/${VALIDATION_THRESHOLDS.minimumCrossSymbolResults} independently tested symbols in the versioned cache` },
     { gate: "cross-timeframe-coverage", passed: timeframes >= VALIDATION_THRESHOLDS.minimumCrossTimeframeResults, reason: `${timeframes}/${VALIDATION_THRESHOLDS.minimumCrossTimeframeResults} independently tested timeframes in the versioned cache` },
@@ -89,6 +92,7 @@ export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt 
     }).length;
     const positiveSetupMarketRatio = setupMatrix.length ? positiveSetupMarkets / setupMatrix.length : 0;
     const setupDegradation = Math.max(0, train.expectancyR - validation.expectancyR, validation.expectancyR - test.expectancyR, train.expectancyR - test.expectancyR);
+    const setupStress = result.setupStressTests?.[setup]?.filter((scenario) => scenario.category !== "baseline") ?? [];
     const setupGates: ValidationGate[] = [
       { gate: "validation-sample", passed: validation.trades >= VALIDATION_THRESHOLDS.minimumValidationTrades, reason: `${validation.trades}/${VALIDATION_THRESHOLDS.minimumValidationTrades} ${setup} validation trades` },
       { gate: "test-sample", passed: test.trades >= VALIDATION_THRESHOLDS.minimumTestTrades, reason: `${test.trades}/${VALIDATION_THRESHOLDS.minimumTestTrades} ${setup} untouched-test trades` },
@@ -103,6 +107,7 @@ export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt 
       { gate: "period-stability", passed: setupRobustness.positivePeriodRatio >= VALIDATION_THRESHOLDS.minimumPositivePeriodRatio, reason: `${(setupRobustness.positivePeriodRatio * 100).toFixed(0)}% positive independent ${setup} periods` },
       { gate: "profit-concentration", passed: setupRobustness.topThreeProfitConcentration <= VALIDATION_THRESHOLDS.maximumTopThreeProfitConcentration, reason: `${(setupRobustness.topThreeProfitConcentration * 100).toFixed(0)}% of ${setup} gross wins from top three trades` },
       { gate: "cost-stress", passed: !VALIDATION_THRESHOLDS.requirePositiveStressedCosts || setupRobustness.stressedCostExpectancyR > 0, reason: `${setupRobustness.stressedCostExpectancyR.toFixed(3)}R ${setup} expectancy at 1.5× costs` },
+      { gate: "stress-suite", passed: setupStress.length >= 8 && setupStress.every((scenario) => scenario.passed) && !setupRobustness.unstable, reason: `${setupStress.filter((scenario) => scenario.passed).length}/${setupStress.length} required ${setup} adverse scenarios passed; unstable=${setupRobustness.unstable}` },
       { gate: "sensitivity", passed: setupSensitivityRatio >= VALIDATION_THRESHOLDS.minimumPositiveSensitivityRatio, reason: `${positiveSetupSensitivity}/${setupRobustness.sensitivity.length} positive ${setup} sensitivity scenarios` },
       { gate: "cross-symbol-coverage", passed: setupSymbols >= VALIDATION_THRESHOLDS.minimumCrossSymbolResults, reason: `${setupSymbols}/${VALIDATION_THRESHOLDS.minimumCrossSymbolResults} independently tested symbols for ${setup}` },
       { gate: "cross-timeframe-coverage", passed: setupTimeframes >= VALIDATION_THRESHOLDS.minimumCrossTimeframeResults, reason: `${setupTimeframes}/${VALIDATION_THRESHOLDS.minimumCrossTimeframeResults} independently tested timeframes for ${setup}` },

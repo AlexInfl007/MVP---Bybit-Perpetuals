@@ -48,8 +48,31 @@ export const DATA_WINDOWS = {
   backtestDefault: 30_000,
   backtestMin: 15_000,
   backtestMax: 50_000,
+  backtestContextMax: 150_000,
   bybitPageSize: 1_000,
   historyConcurrency: 4,
+} as const;
+
+export const BACKTEST_CONFIG = {
+  version: "2026-07-14-phase6-v1",
+  trainPercent: 60,
+  validationPercent: 20,
+  testPercent: 20,
+  walkForwardFolds: 3,
+  walkForwardInitialTrainPercent: 45,
+  walkForwardStepPercent: 15,
+  walkForwardTestPercent: 15,
+  bootstrapTrials: 500,
+  minimumIndependentTrades: 15,
+  minimumRiskAdjustedTrades: 30,
+  stress: {
+    feeMultipliers: [1.5, 2] as const,
+    slippageMultipliers: [1.5, 2] as const,
+    adverseFundingMultiplier: 2,
+    combinedFeeMultiplier: 1.5,
+    combinedSlippageMultiplier: 2,
+    combinedSpreadMultiplier: 1.5,
+  },
 } as const;
 
 export type TimeframePlan = {
