@@ -1,6 +1,6 @@
 import { calculateMetrics, type AdvancedBacktestResult, type BacktestMetrics } from "./backtest-engine.ts";
 import { SETUP_IDS, type SetupId } from "./market.ts";
-import { VALIDATION_THRESHOLDS } from "./strategy-config.ts";
+import { PROFITABILITY_FILTER_CONFIG, VALIDATION_THRESHOLDS } from "./strategy-config.ts";
 
 export type StrategyValidationStatus =
   | "EXPERIMENTAL"
@@ -18,14 +18,17 @@ export type SetupEligibility = {
   gates: ValidationGate[];
   metrics: { train: BacktestMetrics; validation: BacktestMetrics; outOfSample: BacktestMetrics };
   crossMarket: { results: number; symbols: number; timeframes: number; positiveRatio: number };
+  failedReasons: string[];
 };
 export type ProfitabilityDecision = {
+  version: string;
   status: StrategyValidationStatus;
   liveAllowed: boolean;
   checkedAt: number;
   gates: ValidationGate[];
   crossMarket: { results: number; symbols: number; timeframes: number; positiveRatio: number };
   setupEligibility: Record<SetupId, SetupEligibility>;
+  failedReasons: string[];
 };
 
 export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt = Date.now(), peerResults: AdvancedBacktestResult[] = []): ProfitabilityDecision {
@@ -59,6 +62,7 @@ export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt 
     { gate: "live-backtest-parity", passed: !VALIDATION_THRESHOLDS.requireHistoricalMultiTimeframeParity || result.assumptions.multiTimeframeIncluded, reason: result.assumptions.multiTimeframeIncluded ? "Historical test reproduced the live multi-timeframe rule" : "Historical test covers setup-timeframe rules only; live MTF publication remains disabled" },
     { gate: "walk-forward", passed: positiveFolds >= VALIDATION_THRESHOLDS.minimumPositiveWalkForwardFolds, reason: `${positiveFolds}/${result.walkForward.length} positive folds` },
     { gate: "period-stability", passed: result.robustness.positivePeriodRatio >= VALIDATION_THRESHOLDS.minimumPositivePeriodRatio, reason: `${(result.robustness.positivePeriodRatio * 100).toFixed(0)}% positive independent periods` },
+    { gate: "month-stability", passed: independent.profitableMonths >= VALIDATION_THRESHOLDS.minimumProfitableMonths && independent.profitableMonthRatio >= VALIDATION_THRESHOLDS.minimumProfitableMonthRatio, reason: `${independent.profitableMonths}/${independent.totalMonths} profitable untouched-test months; ${(independent.profitableMonthRatio * 100).toFixed(0)}% / ${(VALIDATION_THRESHOLDS.minimumProfitableMonthRatio * 100).toFixed(0)}% minimum` },
     { gate: "profit-concentration", passed: result.robustness.topThreeProfitConcentration <= VALIDATION_THRESHOLDS.maximumTopThreeProfitConcentration, reason: `${(result.robustness.topThreeProfitConcentration * 100).toFixed(0)}% of gross wins from top three trades` },
     { gate: "cost-stress", passed: !VALIDATION_THRESHOLDS.requirePositiveStressedCosts || result.robustness.stressedCostExpectancyR > 0, reason: `${result.robustness.stressedCostExpectancyR.toFixed(3)}R expectancy at 1.5× costs` },
     { gate: "stress-suite", passed: requiredStress.length >= 8 && requiredStress.every((scenario) => scenario.passed) && !result.robustness.unstable, reason: `${requiredStress.filter((scenario) => scenario.passed).length}/${requiredStress.length} required adverse scenarios passed; unstable=${result.robustness.unstable}` },
@@ -105,6 +109,7 @@ export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt 
       { gate: "live-backtest-parity", passed: !VALIDATION_THRESHOLDS.requireHistoricalMultiTimeframeParity || result.assumptions.multiTimeframeIncluded, reason: result.assumptions.multiTimeframeIncluded ? `${setup} historical test reproduced live MTF rules` : `${setup} historical test is setup-timeframe only; live publication disabled` },
       { gate: "walk-forward", passed: positiveSetupFolds >= VALIDATION_THRESHOLDS.minimumPositiveWalkForwardFolds, reason: `${positiveSetupFolds}/${result.walkForward.length} positive ${setup} folds` },
       { gate: "period-stability", passed: setupRobustness.positivePeriodRatio >= VALIDATION_THRESHOLDS.minimumPositivePeriodRatio, reason: `${(setupRobustness.positivePeriodRatio * 100).toFixed(0)}% positive independent ${setup} periods` },
+      { gate: "month-stability", passed: test.profitableMonths >= VALIDATION_THRESHOLDS.minimumProfitableMonths && test.profitableMonthRatio >= VALIDATION_THRESHOLDS.minimumProfitableMonthRatio, reason: `${test.profitableMonths}/${test.totalMonths} profitable untouched-test months for ${setup}` },
       { gate: "profit-concentration", passed: setupRobustness.topThreeProfitConcentration <= VALIDATION_THRESHOLDS.maximumTopThreeProfitConcentration, reason: `${(setupRobustness.topThreeProfitConcentration * 100).toFixed(0)}% of ${setup} gross wins from top three trades` },
       { gate: "cost-stress", passed: !VALIDATION_THRESHOLDS.requirePositiveStressedCosts || setupRobustness.stressedCostExpectancyR > 0, reason: `${setupRobustness.stressedCostExpectancyR.toFixed(3)}R ${setup} expectancy at 1.5× costs` },
       { gate: "stress-suite", passed: setupStress.length >= 8 && setupStress.every((scenario) => scenario.passed) && !setupRobustness.unstable, reason: `${setupStress.filter((scenario) => scenario.passed).length}/${setupStress.length} required ${setup} adverse scenarios passed; unstable=${setupRobustness.unstable}` },
@@ -117,9 +122,9 @@ export function evaluateProfitability(result: AdvancedBacktestResult, checkedAt 
     const setupOosPassed = setupGates.slice(2, 7).every((gate) => gate.passed);
     const setupRobustnessPassed = setupGates.slice(7).every((gate) => gate.passed);
     const setupStatus: StrategyValidationStatus = !setupSampleReady ? "VALIDATING" : !setupOosPassed ? "OOS_FAILED" : !setupRobustnessPassed ? "UNSTABLE" : "WALK_FORWARD_PASSED";
-    return [setup, { status: setupStatus, liveAllowed: setupStatus === "WALK_FORWARD_PASSED", gates: setupGates, metrics: { train, validation, outOfSample: test }, crossMarket: { results: setupMatrix.length, symbols: setupSymbols, timeframes: setupTimeframes, positiveRatio: positiveSetupMarketRatio } }];
+    return [setup, { status: setupStatus, liveAllowed: setupStatus === "WALK_FORWARD_PASSED", gates: setupGates, metrics: { train, validation, outOfSample: test }, crossMarket: { results: setupMatrix.length, symbols: setupSymbols, timeframes: setupTimeframes, positiveRatio: positiveSetupMarketRatio }, failedReasons: setupGates.filter((gate) => !gate.passed).map((gate) => `${gate.gate}: ${gate.reason}`) }];
   })) as Record<SetupId, SetupEligibility>;
   const liveAllowed = SETUP_IDS.some((setup) => setupEligibility[setup].liveAllowed);
   const status = liveAllowed ? "WALK_FORWARD_PASSED" : aggregateStatus;
-  return { status, liveAllowed, checkedAt, gates, crossMarket: { results: matrix.length, symbols, timeframes, positiveRatio: positiveMarketRatio }, setupEligibility };
+  return { version: PROFITABILITY_FILTER_CONFIG.version, status, liveAllowed, checkedAt, gates, crossMarket: { results: matrix.length, symbols, timeframes, positiveRatio: positiveMarketRatio }, setupEligibility, failedReasons: gates.filter((gate) => !gate.passed).map((gate) => `${gate.gate}: ${gate.reason}`) };
 }

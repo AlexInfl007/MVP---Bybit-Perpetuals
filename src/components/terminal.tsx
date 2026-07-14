@@ -5,6 +5,8 @@ import {
   DiagnosticsView,
   ScannerView,
   SignalsView,
+  RiskView,
+  type RiskAccountDraft,
   type SignalRecord,
 } from "@/components/terminal-views";
 import { AdvancedBacktestView } from "@/components/advanced-backtest-view";
@@ -35,8 +37,9 @@ import {
 import { INTERVAL_MS, STRATEGY, type SupportedInterval } from "@/lib/strategy-config";
 import { createBrowserSignalRepository, reconcileSignals } from "@/lib/signal-store";
 import { mergeMarketSnapshots } from "@/lib/market-state";
+import { conservativeCryptoCorrelationGroup, evaluateRisk, type AccountRiskState } from "@/lib/risk-engine";
 
-const tabs = ["Terminal", "Scanner", "Signals", "Diagnostics", "Data Health", "Backtest"] as const;
+const tabs = ["Terminal", "Scanner", "Signals", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
 const timeframes = [
   ["1", "1m"],
   ["5", "5m"],
@@ -74,7 +77,26 @@ type ValidationPayload = {
   };
 };
 
-const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v5");
+const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v6");
+const emptyRiskAccount: RiskAccountDraft = {
+  equity: "", peakEquity: "", availableMargin: "", leverage: "", maintenanceMarginPercent: "",
+  dailyPnl: "", weeklyPnl: "", consecutiveLosses: "", lastLossAt: "", observedSlippageBps: "",
+};
+
+function accountRiskState(draft: RiskAccountDraft, records: SignalRecord[]): AccountRiskState | null {
+  const required = [draft.equity, draft.peakEquity, draft.availableMargin, draft.leverage, draft.maintenanceMarginPercent, draft.dailyPnl, draft.weeklyPnl, draft.consecutiveLosses, draft.observedSlippageBps];
+  if (required.some((value) => value.trim() === "")) return null;
+  if (records.some((record) => record.status === "CONFIRMED" || record.status === "ACTIVE")) return null;
+  const consecutiveLosses = Number(draft.consecutiveLosses);
+  const lastLossAt = draft.lastLossAt ? new Date(draft.lastLossAt).getTime() : null;
+  if (consecutiveLosses >= 3 && !lastLossAt) return null;
+  const state: AccountRiskState = {
+    equity: Number(draft.equity), peakEquity: Number(draft.peakEquity), availableMargin: Number(draft.availableMargin),
+    leverage: Number(draft.leverage), maintenanceMarginRate: Number(draft.maintenanceMarginPercent) / 100,
+    dailyPnl: Number(draft.dailyPnl), weeklyPnl: Number(draft.weeklyPnl), consecutiveLosses, lastLossAt, openPositions: [],
+  };
+  return Object.values(state).slice(0, 8).every((value) => value === null || typeof value === "number" && Number.isFinite(value)) ? state : null;
+}
 
 export function LegacyCandleChart({
   candles,
@@ -196,6 +218,7 @@ export default function Terminal() {
     [latency, setLatency] = useState(0),
     [tab, setTab] = useState<(typeof tabs)[number]>("Terminal"),
     [signals, setSignals] = useState<SignalRecord[]>(() => signalRepository.load()),
+    [riskAccount, setRiskAccount] = useState<RiskAccountDraft>(emptyRiskAccount),
     [mtfLevels, setMtfLevels] = useState<LiquidityLevel[]>([]),
     [mtfAnalysis, setMtfAnalysis] = useState<MultiTimeframeAnalysis | null>(null),
     [validation, setValidation] = useState<
@@ -204,8 +227,10 @@ export default function Terminal() {
     [profitability, setProfitability] = useState<Record<string, ValidationPayload>>({});
   const requestRef = useRef<AbortController | null>(null);
   const streamStatusRef = useRef<StreamStatus>("connecting");
+  const signalsRef = useRef<SignalRecord[]>(signals);
   useEffect(() => {
     signalRepository.save(signals.slice(0, 200));
+    signalsRef.current = signals;
   }, [signals]);
   const load = useCallback(async () => {
     requestRef.current?.abort();
@@ -235,6 +260,14 @@ export default function Terminal() {
       const validationDecision = validationEvidence?.decision;
       const setupDecision = candidate ? validationDecision?.setupEligibility[candidate.setup] : null;
       const timeframeAllowed = mtfAnalysis?.symbol === symbol && mtfAnalysis.setupTimeframe === interval && mtfAnalysis.allowed;
+      const account = accountRiskState(riskAccount, signalsRef.current);
+      const liveRiskDecision = account && livePlan ? evaluateRisk({
+        symbol, correlationGroup: conservativeCryptoCorrelationGroup(), plan: livePlan, account,
+        profitabilityApproved: setupDecision?.liveAllowed === true,
+        criticalDataHealthy: nextCriticalHealth.passed,
+        executionHealthy: streamStatusRef.current !== "stale" && streamStatusRef.current !== "error",
+        observedSlippageBps: Number(riskAccount.observedSlippageBps),
+      }) : null;
       setSignals((current) => reconcileSignals(
         current,
         symbol,
@@ -253,7 +286,8 @@ export default function Terminal() {
         timeframeAllowed === true &&
         nextCriticalHealth.passed &&
         streamStatusRef.current !== "stale" &&
-        streamStatusRef.current !== "error"
+        streamStatusRef.current !== "error" &&
+        liveRiskDecision?.allowed === true
       ) {
         const id = `${symbol}-${interval}-${nextAnalysis.last.t}-${nextAnalysis.signal}`;
         const currentMtfLevels = mtfAnalysis?.symbol === symbol ? mtfLevels : [];
@@ -340,6 +374,7 @@ export default function Terminal() {
                     byRegime: Object.fromEntries(Object.entries(validationEvidence.evidence.byRegime).map(([name, metrics]) => [name, metricEvidence(metrics)])),
                     byDirection: Object.fromEntries(Object.entries(validationEvidence.evidence.byDirection).map(([name, metrics]) => [name, metricEvidence(metrics)])),
                   },
+                  riskDecision: liveRiskDecision,
                 },
                 ...current,
               ].slice(0, 50),
@@ -351,7 +386,7 @@ export default function Terminal() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [symbol, interval, profitability, mtfAnalysis, mtfLevels]);
+  }, [symbol, interval, profitability, mtfAnalysis, mtfLevels, riskAccount]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -485,6 +520,17 @@ export default function Terminal() {
   const price = +(activeMarket?.ticker.lastPrice || 0),
     change = +(activeMarket?.ticker.price24hPcnt || 0) * 100;
   const explainableScore = Math.round(explanation?.scoreComponents.reduce((sum, component) => sum + component.contribution, 0) ?? 0);
+  const displayPlan = analysis?.candidate && price
+    ? materializeExecutionPlan(analysis.candidate, price)
+    : null;
+  const activeAccountRisk = accountRiskState(riskAccount, signals);
+  const activeRiskDecision = displayPlan && activeAccountRisk ? evaluateRisk({
+    symbol, correlationGroup: conservativeCryptoCorrelationGroup(), plan: displayPlan, account: activeAccountRisk,
+    profitabilityApproved: activeSetupDecision?.liveAllowed === true,
+    criticalDataHealthy: criticalHealth.passed,
+    executionHealthy: stream.status !== "stale" && stream.status !== "error",
+    observedSlippageBps: Number(riskAccount.observedSlippageBps),
+  }) : null;
   const signalQualified = Boolean(
     analysis?.candidate?.accepted &&
       activeSetupDecision?.liveAllowed &&
@@ -493,24 +539,28 @@ export default function Terminal() {
       mtfAnalysis.allowed &&
       criticalHealth.passed &&
       stream.status !== "stale" &&
-      stream.status !== "error",
+      stream.status !== "error" &&
+      activeRiskDecision?.allowed,
   );
   const signalBlockReason = !analysis?.candidate
     ? ""
     : analysis.candidate.rejectionReasons.length
-      ? analysis.candidate.rejectionReasons.join(" В· ")
+      ? analysis.candidate.rejectionReasons.join(" · ")
       : !criticalHealth.passed
         ? `Critical market data gate: ${criticalHealth.reason}.`
         : stream.status === "stale" || stream.status === "error"
           ? `WebSocket ${stream.status}; new signals stay paused until the stream recovers.`
           : activeMtf && !activeMtf.allowed
-            ? `MTF: ${activeMtf.verdict}. ${activeMtf.reasons.slice(0, 2).join(" В· ")}`
-            : activeSetupDecision
-              ? `${analysis.candidate.setup} ${activeSetupDecision.status}: ${activeSetupDecision.gates.filter((gate) => !gate.passed).map((gate) => gate.reason).slice(0, 3).join(" В· ")}`
-              : "Strategy validation is pending; live publication is disabled.";
-  const displayPlan = analysis?.candidate && price
-    ? materializeExecutionPlan(analysis.candidate, price)
-    : null;
+            ? `MTF: ${activeMtf.verdict}. ${activeMtf.reasons.slice(0, 2).join(" · ")}`
+            : !activeSetupDecision
+              ? "Strategy validation is pending; live publication is disabled."
+              : !activeSetupDecision.liveAllowed
+                ? `${analysis.candidate.setup} ${activeSetupDecision.status}: ${activeSetupDecision.failedReasons.slice(0, 3).join(" · ")}`
+                : !activeRiskDecision
+                  ? "Risk Engine: complete the real account snapshot; live publication is disabled."
+                  : !activeRiskDecision.allowed
+                    ? `Risk Engine: ${activeRiskDecision.reasons.slice(0, 3).join(" · ")}`
+                    : "All profitability and risk gates passed.";
   const liveAsks =
     analysis?.asks ??
     activeMarket?.orderbook.a.map((item) => [+item[0], +item[1]]) ??
@@ -648,9 +698,7 @@ export default function Terminal() {
                       ? analysis.candidate.rejectionReasons.join(" · ")
                       : activeMtf && !activeMtf.allowed
                         ? `MTF: ${activeMtf.verdict}. ${activeMtf.reasons.slice(0, 2).join(" · ")}`
-                      : activeSetupDecision
-                        ? `${analysis.candidate.setup} ${activeSetupDecision.status}: ${activeSetupDecision.gates.filter((gate) => !gate.passed).map((gate) => gate.reason).slice(0, 3).join(" · ")}`
-                        : "Strategy validation is pending; live publication is disabled."
+                      : signalBlockReason
                     : signalQualified
                       ? `Closed-candle setup confirmed. ${activeSetupDecision?.status}; setup OOS expectancy ${activeSetupDecision?.metrics.outOfSample.expectancyR.toFixed(3)}R.`
                       : `No supported setup on the latest closed candle. Manual report: ${validationVerdict ?? "NOT RUN"}.`}
@@ -669,6 +717,14 @@ export default function Terminal() {
                 <p>
                   <span>TARGET</span>
                   <b>{displayPlan ? formatPrice(displayPlan.target) : "—"}</b>
+                </p>
+                <p>
+                  <span>RISK STATUS</span>
+                  <b className={activeRiskDecision?.allowed ? "green" : "purple"}>{activeRiskDecision?.status ?? "INPUT REQUIRED"}</b>
+                </p>
+                <p>
+                  <span>POSITION SIZE</span>
+                  <b>{activeRiskDecision ? activeRiskDecision.calculations.positionSize.toFixed(6) : "—"}</b>
                 </p>
               </div>
             </div>
@@ -729,6 +785,7 @@ export default function Terminal() {
           {tab === "Signals" && <SignalsView records={signals} />}{" "}
           {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} />}{" "}
           {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} />}{" "}
+          {tab === "Risk" && <RiskView draft={riskAccount} decision={activeRiskDecision} onChange={(field, value) => setRiskAccount((current) => ({ ...current, [field]: value }))} />}{" "}
           {tab === "Backtest" && (
             <AdvancedBacktestView
               symbol={symbol}

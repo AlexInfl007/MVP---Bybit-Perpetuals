@@ -162,6 +162,8 @@ export const VALIDATION_THRESHOLDS = {
   maximumDrawdownR: 12,
   minimumPositiveWalkForwardFolds: 2,
   minimumPositivePeriodRatio: 0.5,
+  minimumProfitableMonths: 2,
+  minimumProfitableMonthRatio: 0.5,
   maximumTopThreeProfitConcentration: 0.65,
   requirePositiveConfidenceLowerBound: true,
   requirePositiveStressedCosts: true,
@@ -173,6 +175,29 @@ export const VALIDATION_THRESHOLDS = {
   requireCompleteFundingHistory: true,
   requireHistoricalMultiTimeframeParity: true,
   cacheTtlMs: 24 * 60 * 60_000,
+} as const;
+
+export const PROFITABILITY_FILTER_CONFIG = {
+  version: "2026-07-14-phase7-v1",
+} as const;
+
+export const RISK_CONFIG = {
+  version: "2026-07-14-phase7-v1",
+  riskPerTradePercent: 0.5,
+  maximumTotalOpenRiskPercent: 2,
+  maximumSimultaneousPositions: 4,
+  maximumSymbolExposurePercent: 30,
+  maximumDirectionalExposurePercent: 60,
+  maximumCorrelatedExposurePercent: 50,
+  dailyLossLimitPercent: 2,
+  weeklyLossLimitPercent: 4,
+  maximumDrawdownPercent: 10,
+  cooldownAfterConsecutiveLosses: 3,
+  cooldownMs: 4 * 60 * 60_000,
+  maximumLeverage: 5,
+  minimumNetRiskReward: 1.5,
+  conservativeBufferBps: 2,
+  maximumObservedSlippageBps: 10,
 } as const;
 
 export function isSupportedSymbol(value: string): value is SupportedSymbol {

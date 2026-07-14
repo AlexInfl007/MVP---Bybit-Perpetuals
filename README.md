@@ -10,6 +10,7 @@
 - Backtest `2026-07-14-phase6-v1` reproduces the live multi-timeframe directional veto with causally closed HTF/LTF candles and refuses to claim parity when any required historical window is incomplete.
 - Live publication is closed by default and requires an automatic, versioned 15,000-candle validation result for the exact symbol/timeframe.
 - Every validation, untouched OOS, confidence-interval, profit-factor, drawdown, walk-forward, period-stability, profit-concentration, full stress-suite and sensitivity gate must pass.
+- Profitability Filter `2026-07-14-phase7-v1` additionally requires at least two profitable untouched-test months, cross-symbol/timeframe independence and exposes every failed aggregate/setup gate verbatim.
 - Those gates are evaluated independently for every setup ID; a profitable aggregate or another setup can never unlock an unproven setup.
 - Strategy `2.2.0` contains ten symmetric setup IDs across five non-duplicate families: liquidity reclaim, confirmed breakout/breakdown, breakout retest, trend pullback and range mean reversion. The typed catalogue documents every rule and expiration contract.
 - Validation also requires complete timestamped Bybit funding-rate and mark-price coverage plus a configurable train→validation→test expectancy-degradation ceiling.
@@ -20,6 +21,9 @@
 - `GET /api/validation/matrix` exposes cross-market coverage and `/api/validation/recompute` performs the protected scheduled refresh configured in `vercel.json`.
 - Market explanations expose timestamped structure, liquidity, volume, OI, funding, public trade-flow, volatility and MTF evidence. They also emit typed liquidity/OI/funding/order-flow states plus a scenario invalidation reference. Pressure/confidence values are explainable indices, not probabilities.
 - Historical candle clicks produce a bounded decision snapshot that cannot read future candles and labels unavailable historical derivative evidence instead of substituting current values.
+- Risk Engine `2026-07-14-phase7-v1` is independent from signal generation. It requires real equity, margin, PnL and open-position inputs; absent account context blocks publication instead of inventing a default balance.
+- Cost-aware effective stop distance determines monetary risk and position size. The engine also gates total/symbol/directional/correlated exposure, daily/weekly/account drawdown, loss cooldown, execution quality, margin, liquidation distance and net R/R. Leverage never increases allowed risk.
+- Scanner rows separate profitability evidence from account risk and remain `ACCOUNT_CONTEXT_REQUIRED` until a real snapshot passes. Approved signal records include the immutable risk decision and sizing evidence.
 
 Local cache persistence uses the writable `.data` directory and falls back to process memory when the filesystem is read-only. A multi-instance/serverless deployment must provide shared durable database, KV or object storage; the bundled adapter is not cross-instance persistence.
 
@@ -51,7 +55,8 @@ npm run dev
 3. `market.ts` рассчитывает EMA, ATR, режим и единый pipeline кандидата.
 4. `detectCandidate` используется и live-анализом, и `backtest-engine.ts`.
 5. Backtest входит только на open следующей свечи, считает издержки и формирует train/validation/test + walk-forward отчёт.
-6. UI разделяет биржевые значения, расчётные признаки, diagnostics и data health.
+6. `risk-engine.ts` независимо применяет account, execution и portfolio limits после Profitability Filter.
+7. UI разделяет биржевые значения, расчётные признаки, diagnostics, data health и явные risk inputs.
 
 Все параметры находятся в `src/lib/strategy-config.ts` и имеют `strategyVersion`/`parameterVersion`.
 
@@ -96,6 +101,7 @@ Pipeline проверяет formation, confirmation, volume, regime, ATR и risk
 - `GET /api/ready` — readiness конфигурации.
 - `GET /api/market?symbol=BTCUSDT&interval=15` — market snapshot + source health.
 - `GET /api/backtest?symbol=BTCUSDT&interval=15` — historical report.
+- `POST /api/risk` — non-cacheable independent risk decision для immutable plan и реального account snapshot; setup profitability берётся только из server-side validation cache, а блокировка возвращает HTTP 422 с точными причинами.
 
 Symbol/timeframe ограничены whitelist. API имеют best-effort in-memory rate limit, request ID, safe errors, timeout и exponential backoff с jitter. Для нескольких serverless instances нужен distributed rate limiter.
 
@@ -126,6 +132,7 @@ Vercel: импортируйте репозиторий как Next.js project; 
 - Scanner анализирует 8 активных рынков на 5m/15m/1h; автоматическая полная валидация каждой комбинации выполняется и кэшируется отдельно, чтобы не перегружать Bybit и интерфейс.
 - Backtest учитывает timestamped funding по публичной истории Bybit и mark-price на settlement; неполное покрытие funding/mark-price блокирует live validation.
 - Нет серверной БД и reconciliation фактических outcomes.
+- Нет приватного Bybit account feed: Risk-панель и `/api/risk` требуют реальные account/open-position значения; при их отсутствии live-сигнал блокируется.
 - In-memory rate limit не глобален в serverless.
 - График использует Lightweight Charts с lazy history, ограниченным клиентским буфером и инспектором; OI/funding/liquidation overlays строятся только из доступного bounded snapshot и пока не образуют полный архив производных данных для каждой прошлой свечи.
 - Историческая устойчивость стратегии не заявляется без достаточного untouched OOS результата.

@@ -65,7 +65,10 @@ async function scanMarket({ symbol, interval }: ScanTask, signal?: AbortSignal):
       mtfStatus: mtf.alignment,
       mtfAllowed: mtf.allowed,
       mtfReasons: mtf.reasons,
-      liveAllowed: setupDecision?.liveAllowed === true,
+      profitabilityAllowed: setupDecision?.liveAllowed === true,
+      riskStatus: "ACCOUNT_CONTEXT_REQUIRED",
+      riskReasons: ["Scanner has no authenticated real account snapshot; use the independent Risk Engine before publication"],
+      liveAllowed: false,
       closedThrough: last.t,
       error: null,
     };

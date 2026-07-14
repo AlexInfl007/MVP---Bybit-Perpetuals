@@ -24,6 +24,7 @@ import { validateHistoryCacheEntry } from "../src/lib/history-cache.ts";
 import { analyzeMarketRegime } from "../src/lib/market-regime.ts";
 import { buildMarketFeatures } from "../src/lib/feature-engine.ts";
 import type { Market } from "../src/lib/market.ts";
+import { conservativeCryptoCorrelationGroup, evaluateRisk, type RiskRequest } from "../src/lib/risk-engine.ts";
 
 const step = 900_000;
 const raw = (t: number, o: number, h: number, l: number, c: number, v = 10): RawCandle =>
@@ -566,7 +567,7 @@ test("profitability filter blocks weak evidence and admits only robust independe
   assert.ok(weakDecision.gates.some((gate) => gate.gate === "stress-suite" && !gate.passed));
 
   const template: BacktestTrade = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, executionCostR: 0.1, fundingCostR: 0, fundingSettlements: 0, costR: 0.1, holdingCandles: 1, terminalAtSegmentEnd: false, resultR: 2, outcome: "TARGET" };
-  const trades = Array.from({ length: 40 }, (_, index) => ({ ...template, signalTime: index * 3, resultR: index % 2 ? -0.5 : 2, outcome: index % 2 ? "STOP" as const : "TARGET" as const }));
+  const trades = Array.from({ length: 40 }, (_, index) => ({ ...template, signalTime: index * 2_678_400_000, entryTime: index * 2_678_400_000 + 1, exitTime: index * 2_678_400_000 + 2, resultR: index % 2 ? -0.5 : 2, outcome: index % 2 ? "STOP" as const : "TARGET" as const }));
   const metrics = calculateMetrics(trades);
   const segment = { ...metrics, from: 0, to: 100, tradeLog: trades, terminal: { forcedTimeExits: 0, truncatedHorizonExits: 0, openPositionsExcluded: 0 as const } };
   const sensitivity = Array.from({ length: 5 }, (_, index) => ({ scenario: `scenario-${index}`, trades: 40, expectancyR: 0.5, profitFactor: 2, maxDrawdownR: 3 }));
@@ -611,6 +612,69 @@ test("profitability filter blocks weak evidence and admits only robust independe
   const degraded = evaluateProfitability({ ...robust, train: { ...segment, expectancyR: 1.5 }, partitions: { ...robust.partitions, train: { ...robust.partitions.train, bySetup: { LIQUIDITY_RECLAIM_LONG: degradedTrain } } } }, 2, peers);
   assert.equal(degraded.liveAllowed, false);
   assert.ok(degraded.gates.some((gate) => gate.gate === "train-oos-degradation" && !gate.passed));
+  const oneMonthTrades = trades.map((trade, index) => ({ ...trade, signalTime: index * 3, entryTime: index * 3 + 1, exitTime: index * 3 + 2 }));
+  const oneMonthMetrics = calculateMetrics(oneMonthTrades);
+  const oneMonthSegment = { ...segment, ...oneMonthMetrics, tradeLog: oneMonthTrades };
+  const oneMonth = evaluateProfitability({ ...robust, outOfSample: oneMonthSegment, partitions: { ...robust.partitions, outOfSample: { ...robust.partitions.outOfSample, bySetup: { LIQUIDITY_RECLAIM_LONG: oneMonthMetrics } } } }, 2, peers);
+  assert.ok(oneMonth.gates.some((gate) => gate.gate === "month-stability" && !gate.passed));
+  assert.equal(oneMonth.setupEligibility.LIQUIDITY_RECLAIM_LONG.liveAllowed, false);
+  assert.equal(decision.version, "2026-07-14-phase7-v1");
+  assert.deepEqual(decision.failedReasons, []);
+  assert.ok(degraded.failedReasons.some((reason) => reason.startsWith("train-oos-degradation:")));
+});
+
+test("risk engine sizes from effective stop distance with exact cost-aware fixture results", () => {
+  const request: RiskRequest = {
+    symbol: "BTCUSDT", correlationGroup: conservativeCryptoCorrelationGroup(),
+    plan: { direction: "LONG", entry: 100, stop: 98, target: 104, riskReward: 2 },
+    account: { equity: 10_000, peakEquity: 10_000, availableMargin: 5_000, leverage: 2, maintenanceMarginRate: 0.005, dailyPnl: 0, weeklyPnl: 0, consecutiveLosses: 0, lastLossAt: null, openPositions: [] },
+    profitabilityApproved: true, criticalDataHealthy: true, executionHealthy: true, observedSlippageBps: 2, now: 10_000,
+  };
+  const decision = evaluateRisk(request);
+  assert.equal(decision.allowed, true);
+  assert.equal(decision.version, "2026-07-14-phase7-v1");
+  assert.equal(decision.calculations.monetaryRisk, 50);
+  assert.equal(decision.calculations.riskPercent, 0.5);
+  assert.equal(decision.calculations.rawStopDistance, 2);
+  assert.equal(decision.calculations.effectiveStopDistance, 2.2);
+  assert.equal(decision.calculations.positionSize, 22.7272727273);
+  assert.equal(decision.calculations.positionNotional, 2272.7272727273);
+  assert.equal(decision.calculations.expectedNetProfit, 86.8181818182);
+  assert.equal(decision.calculations.expectedNetLoss, 50);
+  assert.equal(decision.calculations.netRiskReward, 1.7363636364);
+  assert.equal(decision.calculations.marginRequired, 1136.3636363636);
+  assert.equal(decision.calculations.liquidationPrice, 50.5);
+  const higherLeverage = evaluateRisk({ ...request, account: { ...request.account, leverage: 4 } });
+  assert.equal(higherLeverage.calculations.monetaryRisk, decision.calculations.monetaryRisk);
+  assert.equal(higherLeverage.calculations.positionSize, decision.calculations.positionSize);
+  assert.ok(higherLeverage.calculations.marginRequired < decision.calculations.marginRequired);
+  const afterTwoLosses = evaluateRisk({ ...request, account: { ...request.account, consecutiveLosses: 2, lastLossAt: 9_000 } });
+  assert.equal(afterTwoLosses.calculations.monetaryRisk, decision.calculations.monetaryRisk);
+  const short = evaluateRisk({ ...request, plan: { direction: "SHORT", entry: 100, stop: 102, target: 96, riskReward: 2 } });
+  assert.equal(short.allowed, true);
+  assert.equal(short.calculations.positionSize, decision.calculations.positionSize);
+  assert.equal(short.calculations.liquidationPrice, 149.5);
+});
+
+test("risk engine independently blocks portfolio, loss, execution and profitability breaches", () => {
+  const decision = evaluateRisk({
+    symbol: "BTCUSDT", correlationGroup: conservativeCryptoCorrelationGroup(),
+    plan: { direction: "LONG", entry: 100, stop: 98, target: 104, riskReward: 2 },
+    account: {
+      equity: 10_000, peakEquity: 11_000, availableMargin: 5_000, leverage: 2, maintenanceMarginRate: 0.005,
+      dailyPnl: -250, weeklyPnl: -450, consecutiveLosses: 3, lastLossAt: 9_000,
+      openPositions: [{ symbol: "ETHUSDT", direction: "LONG", quantity: 210, entry: 100, currentPrice: 100, stop: 99, correlationGroup: conservativeCryptoCorrelationGroup() }],
+    },
+    profitabilityApproved: false, criticalDataHealthy: false, executionHealthy: false, observedSlippageBps: 12, now: 10_000,
+  });
+  assert.equal(decision.allowed, false);
+  const failed = new Set(decision.gates.filter((gate) => !gate.passed).map((gate) => gate.gate));
+  for (const gate of ["profitability-filter", "data-quality", "execution-quality", "risk-per-trade", "total-open-risk", "directional-exposure", "correlated-exposure", "daily-loss", "weekly-loss", "loss-cooldown"])
+    assert.ok(failed.has(gate), `${gate} must block the trade`);
+  assert.ok(decision.reasons.every((reason) => reason.includes(":")));
+  assert.equal(decision.calculations.dailyDrawdownPercent, 2.5);
+  assert.equal(decision.calculations.weeklyDrawdownPercent, 4.5);
+  assert.equal(decision.calculations.accountDrawdownPercent, 9.0909090909);
 });
 
 test("market structure emits timestamped explainable movement states", () => {
@@ -906,6 +970,8 @@ test("scanner helper finalizes non-candidate rows and blocks live eligibility on
       validationFailedGates: [],
       mtfStatus: "conflict",
       mtfReasons: ["4h trend conflicts"],
+      profitabilityAllowed: true,
+      riskStatus: "APPROVED",
       liveAllowed: true,
       closedThrough: step * 100,
       error: null,
@@ -983,6 +1049,8 @@ test("scanner diagnostics summarize unavailable data, filters and live-eligible 
       validationFailedGates: [],
       mtfStatus: "aligned",
       mtfReasons: [],
+      profitabilityAllowed: true,
+      riskStatus: "APPROVED",
       liveAllowed: true,
       closedThrough: step * 100,
       error: null,
@@ -1000,7 +1068,23 @@ test("scanner diagnostics summarize unavailable data, filters and live-eligible 
   assert.equal(diagnostics.negativeOosExpectancy, 1);
   assert.equal(diagnostics.backtestRejected, 1);
   assert.equal(diagnostics.profitabilityFiltered, 0);
+  assert.equal(diagnostics.riskFiltered, 0);
   assert.equal(diagnostics.liveEligible, 1);
+});
+
+test("scanner keeps profitability and account-risk publication gates separate", () => {
+  const [row] = finalizeScannerRows([{
+    symbol: "BTCUSDT", interval: "15",
+    candidate: { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", accepted: true, score: 90, riskReward: 2, rejectionReasons: [], stages: [] },
+    validationStatus: "WALK_FORWARD_PASSED", validationFailedGates: [], mtfStatus: "aligned", mtfReasons: [],
+    profitabilityAllowed: true, riskStatus: "ACCOUNT_CONTEXT_REQUIRED", liveAllowed: false, error: null,
+  }]);
+  assert.equal(row.status, "FILTERED");
+  assert.equal(row.liveAllowed, false);
+  assert.ok(row.rejectionReasons?.some((reason) => reason.startsWith("risk:")));
+  const diagnostics = summarizeScannerDiagnostics([row]);
+  assert.equal(diagnostics.profitabilityFiltered, 0);
+  assert.equal(diagnostics.riskFiltered, 1);
 });
 
 function settled<T extends Record<string, unknown>>(result: T): PromiseFulfilledResult<T> {

@@ -6,6 +6,7 @@ import { formatPrice } from "@/lib/market";
 import type { StreamStatus } from "@/hooks/use-bybit-stream";
 import { STRATEGY } from "@/lib/strategy-config";
 import type { SignalStatus } from "@/lib/signal-store";
+import type { RiskDecision } from "@/lib/risk-engine";
 import { deriveDataHealthRows, formatAge, getMarketSourceTimestamp, type CacheHealthSnapshot } from "@/lib/data-health";
 export type { SignalStatus } from "@/lib/signal-store";
 
@@ -41,6 +42,20 @@ export type SignalRecord = {
   targetLiquidity: SignalLiquidityReference | null;
   scoreComponents: ExplanationScoreComponent[];
   historicalEvidence: HistoricalSignalEvidence;
+  riskDecision: RiskDecision;
+};
+
+export type RiskAccountDraft = {
+  equity: string;
+  peakEquity: string;
+  availableMargin: string;
+  leverage: string;
+  maintenanceMarginPercent: string;
+  dailyPnl: string;
+  weeklyPnl: string;
+  consecutiveLosses: string;
+  lastLossAt: string;
+  observedSlippageBps: string;
 };
 
 type SignalLiquidityReference = { type: string; price: number; timeframe: string; status: string; timestamp: number; reason: string };
@@ -64,7 +79,7 @@ type HistoricalSignalEvidence = {
 type ScannerPayload = {
   generatedAt: number;
   diagnostics: Record<string, number>;
-  rows: Array<{ symbol: string; interval: string; price?: number; regime?: string; lower?: number; upper?: number; candidate: { setup: SetupId; family?: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[] } | null; validationStatus?: string; validationFailedGates?: string[]; historical?: { trades: number; expectancyR: number; profitFactor: number; maxDrawdownR: number; expectancyCiLow: number; expectancyCiHigh: number; checkedAt: number }; mtfStatus?: string; mtfReasons?: string[]; status?: string; rejectionReasons?: string[]; liveAllowed: boolean; closedThrough?: number; error?: string | null }>;
+  rows: Array<{ symbol: string; interval: string; price?: number; regime?: string; lower?: number; upper?: number; candidate: { setup: SetupId; family?: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[] } | null; validationStatus?: string; validationFailedGates?: string[]; historical?: { trades: number; expectancyR: number; profitFactor: number; maxDrawdownR: number; expectancyCiLow: number; expectancyCiHigh: number; checkedAt: number }; mtfStatus?: string; mtfReasons?: string[]; riskStatus?: string; status?: string; rejectionReasons?: string[]; liveAllowed: boolean; closedThrough?: number; error?: string | null }>;
 };
 
 export function ScannerView({ onOpen }: { onOpen: () => void }) {
@@ -90,7 +105,7 @@ export function ScannerView({ onOpen }: { onOpen: () => void }) {
       <div className="data-table">
         <div className="table-row table-head"><span>MARKET / TF</span><span>PRICE</span><span>REGIME*</span><span>LOWER LIQ*</span><span>UPPER LIQ*</span><span>SCENARIO / VALIDATION*</span><span>STATUS*</span></div>
         {payload?.rows.length ? payload.rows.map((row) => <div className="table-row" key={`${row.symbol}:${row.interval}`} title={(row.rejectionReasons?.length ? row.rejectionReasons : ["No supported formation on the latest closed candle"]).join(" · ")}>
-          <strong>{row.symbol} · {row.interval}m</strong><b>{row.price ? formatPrice(row.price) : "—"}</b><span>{row.regime ?? "DATA UNAVAILABLE"}</span><span>{row.lower ? formatPrice(row.lower) : "—"}</span><span>{row.upper ? formatPrice(row.upper) : "—"}</span><em>{row.candidate?.family ?? row.candidate?.setup ?? "NO SETUP"} · MTF {row.mtfStatus ?? "n/a"} · {row.validationStatus ?? "NOT VALIDATED"}{row.candidate ? ` · ${row.candidate.riskReward.toFixed(1)}R` : ""}{row.historical ? ` · OOS ${row.historical.trades} / ${row.historical.expectancyR.toFixed(2)}R / PF ${row.historical.profitFactor.toFixed(2)} / DD ${row.historical.maxDrawdownR.toFixed(1)}R` : " · no historical sample"}</em><strong className={row.liveAllowed ? "green" : "purple"}>{row.status ?? (row.error ? "DATA UNAVAILABLE" : "FILTERED")}</strong>
+          <strong>{row.symbol} · {row.interval}m</strong><b>{row.price ? formatPrice(row.price) : "—"}</b><span>{row.regime ?? "DATA UNAVAILABLE"}</span><span>{row.lower ? formatPrice(row.lower) : "—"}</span><span>{row.upper ? formatPrice(row.upper) : "—"}</span><em>{row.candidate?.family ?? row.candidate?.setup ?? "NO SETUP"} · MTF {row.mtfStatus ?? "n/a"} · {row.validationStatus ?? "NOT VALIDATED"} · RISK {row.riskStatus ?? "NOT EVALUATED"}{row.candidate ? ` · ${row.candidate.riskReward.toFixed(1)}R` : ""}{row.historical ? ` · OOS ${row.historical.trades} / ${row.historical.expectancyR.toFixed(2)}R / PF ${row.historical.profitFactor.toFixed(2)} / DD ${row.historical.maxDrawdownR.toFixed(1)}R` : " · no historical sample"}</em><strong className={row.liveAllowed ? "green" : "purple"}>{row.status ?? (row.error ? "DATA UNAVAILABLE" : "FILTERED")}</strong>
         </div>) : <EmptyState text={error || "Scanning validated Bybit closed candles…"} />}
       </div>
       <p className="method-note">* Calculated from closed candles. Hover a row for exact rejection reasons. OI, funding, order book and trade flow remain context unless a versioned strategy explicitly declares them; score is not a calibrated probability.</p>
@@ -106,11 +121,32 @@ export function SignalsView({ records }: { records: SignalRecord[] }) {
         <header><div><small>{record.direction} · {record.signal}</small><b>{record.symbol} · {record.interval}m</b><span>{record.marketRegime} · confirmed {new Date(record.candleTime).toLocaleString("ru-RU")}{record.resolvedAt ? ` · resolved ${new Date(record.resolvedAt).toLocaleString("ru-RU")}` : ""}</span></div><strong className={record.status === "CONFIRMED" || record.status === "ACTIVE" || record.status === "TARGET_REACHED" ? "green" : "purple"}>{record.status}</strong></header>
         <div className="signal-plan"><Metric label="ENTRY" value={formatPrice(record.price)} /><Metric label="STOP" value={formatPrice(record.stop)} /><Metric label="TARGET" value={formatPrice(record.target)} /><Metric label="RISK / REWARD" value={`${record.riskReward.toFixed(2)}R`} /><Metric label="EXPIRES" value={new Date(record.expiryTime).toLocaleString("ru-RU")} /><Metric label="DATA QUALITY" value={`${record.dataQuality}/100`} /></div>
         <div className="signal-evidence"><div><small>CONFIRMATION / INVALIDATION</small><p>{record.confirmingFactors.join(" · ")}</p><p className="red">{record.counterFactors.join(" · ") || "No material counter-factor at confirmation"}</p><p>{record.invalidationCondition}</p></div><div><small>LIQUIDITY REFERENCES</small><p>Nearest: {formatLiquidity(record.nearestLiquidity)}</p><p>Target: {formatLiquidity(record.targetLiquidity)}</p></div></div>
+        <div className="signal-plan historical"><Metric label="MONETARY RISK" value={record.riskDecision.calculations.monetaryRisk.toFixed(2)} /><Metric label="POSITION SIZE" value={record.riskDecision.calculations.positionSize.toFixed(6)} /><Metric label="MARGIN" value={record.riskDecision.calculations.marginRequired.toFixed(2)} /><Metric label="NET R/R" value={`${record.riskDecision.calculations.netRiskReward.toFixed(2)}R`} /><Metric label="LIQUIDATION" value={formatPrice(record.riskDecision.calculations.liquidationPrice)} /><Metric label="TOTAL OPEN RISK" value={`${record.riskDecision.calculations.totalOpenRiskPercent.toFixed(2)}%`} /></div>
         <div className="signal-plan historical"><Metric label="OOS SAMPLE" value={String(record.historicalEvidence.untouchedTest.trades)} /><Metric label="OOS EXPECTANCY" value={`${record.historicalEvidence.untouchedTest.expectancyR.toFixed(3)}R`} /><Metric label="PROFIT FACTOR" value={record.historicalEvidence.untouchedTest.profitFactor.toFixed(2)} /><Metric label="MAX DRAWDOWN" value={`${record.historicalEvidence.untouchedTest.maxDrawdownR.toFixed(2)}R`} /><Metric label="95% CI" value={`${record.historicalEvidence.untouchedTest.expectancyCiLow.toFixed(2)}…${record.historicalEvidence.untouchedTest.expectancyCiHigh.toFixed(2)}R`} /><Metric label="LAST BACKTEST" value={new Date(record.historicalEvidence.calculatedAt).toLocaleString("ru-RU")} /></div>
         <details><summary>Immutable evidence snapshot</summary><p>Confirmation OHLCV: O {formatPrice(record.confirmationCandle.o)} H {formatPrice(record.confirmationCandle.h)} L {formatPrice(record.confirmationCandle.l)} C {formatPrice(record.confirmationCandle.c)} V {record.confirmationCandle.v.toLocaleString()}</p><p>Train {record.historicalEvidence.train.trades} / {record.historicalEvidence.train.expectancyR.toFixed(2)}R · Validation {record.historicalEvidence.validation.trades} / {record.historicalEvidence.validation.expectancyR.toFixed(2)}R · Test {record.historicalEvidence.untouchedTest.trades} / {record.historicalEvidence.untouchedTest.expectancyR.toFixed(2)}R · Average planned R/R {record.historicalEvidence.averageRiskReward.toFixed(2)}R</p><p>Directions: {formatBreakdown(record.historicalEvidence.byDirection)} · Regimes: {formatBreakdown(record.historicalEvidence.byRegime)} · Setups: {formatBreakdown(record.historicalEvidence.bySetup)}</p><p>Score: {record.score}/100 · {record.scoreComponents.map((component) => `${component.component} ${component.score.toFixed(0)}`).join(" · ")}</p><p>Costs per side: {record.historicalEvidence.assumptions.feeBpsPerSide} bps fee + {record.historicalEvidence.assumptions.slippageBpsPerSide} bps slippage + {record.historicalEvidence.assumptions.spreadBpsPerSide} bps spread. Funding included: {String(record.historicalEvidence.assumptions.fundingIncluded)}.</p><p>Strategy v{record.strategyVersion} · parameters {record.parameterVersion} · validation {record.validationStatus}</p></details>
       </article>) : <EmptyState text="No scenario has passed every quality gate on a closed candle." />}</div>
     </section>
   );
+}
+
+export function RiskView({ draft, onChange, decision }: { draft: RiskAccountDraft; onChange: (field: keyof RiskAccountDraft, value: string) => void; decision: RiskDecision | null }) {
+  const fields: Array<{ key: keyof RiskAccountDraft; label: string; placeholder: string; step?: string }> = [
+    { key: "equity", label: "CURRENT EQUITY", placeholder: "real account value", step: "0.01" },
+    { key: "peakEquity", label: "PEAK EQUITY", placeholder: "peak account value", step: "0.01" },
+    { key: "availableMargin", label: "AVAILABLE MARGIN", placeholder: "free margin", step: "0.01" },
+    { key: "leverage", label: "LEVERAGE", placeholder: "1–5", step: "0.1" },
+    { key: "maintenanceMarginPercent", label: "MAINTENANCE MARGIN %", placeholder: "e.g. 0.5", step: "0.01" },
+    { key: "dailyPnl", label: "DAILY PNL", placeholder: "negative for loss", step: "0.01" },
+    { key: "weeklyPnl", label: "WEEKLY PNL", placeholder: "negative for loss", step: "0.01" },
+    { key: "consecutiveLosses", label: "CONSECUTIVE LOSSES", placeholder: "0", step: "1" },
+    { key: "observedSlippageBps", label: "OBSERVED SLIPPAGE BPS", placeholder: "measured execution", step: "0.01" },
+  ];
+  return <section className="feature-view">
+    <div className="view-heading"><div><small>INDEPENDENT RISK ENGINE</small><h2>Real account risk snapshot</h2><p>No default capital is invented. Complete the current account snapshot; active positions must be supplied through the risk API.</p></div><span className={`verdict verdict-${decision?.allowed ? "pass" : "reject"}`}>{decision?.status ?? "INPUT REQUIRED"}</span></div>
+    <div className="risk-form">{fields.map((field) => <label key={field.key}><small>{field.label}</small><input type="number" inputMode="decimal" step={field.step ?? "any"} value={draft[field.key]} placeholder={field.placeholder} onChange={(event) => onChange(field.key, event.target.value)} /></label>)}<label><small>LAST LOSS TIME</small><input type="datetime-local" value={draft.lastLossAt} onChange={(event) => onChange("lastLossAt", event.target.value)} /></label></div>
+    {decision ? <><div className="signal-plan historical"><Metric label="MONETARY RISK" value={decision.calculations.monetaryRisk.toFixed(2)} /><Metric label="POSITION SIZE" value={decision.calculations.positionSize.toFixed(6)} /><Metric label="NOTIONAL" value={decision.calculations.positionNotional.toFixed(2)} /><Metric label="NET PROFIT / LOSS" value={`${decision.calculations.expectedNetProfit.toFixed(2)} / -${decision.calculations.expectedNetLoss.toFixed(2)}`} /><Metric label="TOTAL EXPOSURE" value={`${decision.calculations.totalOpenExposurePercent.toFixed(2)}%`} /><Metric label="ACCOUNT DD" value={`${decision.calculations.accountDrawdownPercent.toFixed(2)}%`} /></div><div className="diagnostic-list">{decision.gates.map((gate) => <DiagnosticRow key={gate.gate} item={{ stage: gate.gate, passed: gate.passed, reason: gate.reason }} />)}</div></> : <EmptyState text="Risk remains blocked until every real account field and an executable candidate are available." />}
+    <p className="method-note">This calculator does not place orders. Leverage changes margin and liquidation distance, never the allowed monetary risk.</p>
+  </section>;
 }
 
 function Metric({ label, value }: { label: string; value: string }) { return <div><small>{label}</small><b>{value}</b></div>; }

@@ -1,5 +1,27 @@
 # Technical audit and implementation report
 
+## Phase 7 pre-fix audit — 2026-07-14
+
+- The phase-6 validation decision already failed closed on setup-specific OOS, confidence, profit factor, drawdown, walk-forward, concentration, cross-market coverage, sensitivity and stress evidence, but it did not expose a versioned list of exact failed reasons and had no explicit month-dependence gate.
+- `liveAllowed` represented profitability eligibility in scanner rows even though no real account equity, margin, open-risk or loss snapshot existed. A future profitable setup could therefore reach the client signal path without an independent portfolio-risk veto.
+- Position size, effective stop distance, monetary risk, expected net P/L, margin/liquidation distance and portfolio/correlation limits were absent. The terminal displayed entry/stop/target only and could not honestly invent account-currency values.
+- Phase 7 is restricted to the Profitability Filter, independent Risk Engine and their publication/signal-card integration. Paper trading, degradation monitoring and phase-9 persistence/deployment work are excluded.
+
+### Phase 7 outcome
+
+- Profitability Filter `2026-07-14-phase7-v1` exposes exact aggregate and per-setup failed reasons. It retains all phase-6 OOS/walk-forward/stress/cross-market gates and adds an explicit requirement for at least two profitable untouched-test months with a minimum 50% profitable-month ratio.
+- Risk Engine `2026-07-14-phase7-v1` is independent from candidate generation. It consumes an immutable execution plan plus a real account/open-position snapshot and may veto a trade even when profitability passed.
+- Effective stop distance includes the raw stop, round-trip fees/spread/slippage, conservative buffer and optional adverse funding. Position size is `allowed monetary risk / effective stop distance`; leverage changes margin and modelled liquidation distance but never allowed monetary risk.
+- The engine reports monetary risk, risk percent, quantity/notional, expected net profit/loss, net R/R, margin/liquidation distance, total open risk/exposure, symbol/directional/correlated exposure and daily/weekly/account drawdown.
+- Versioned limits cover 0.5% risk per trade, 2% total open risk, four positions, symbol/directional/correlation exposure, daily/weekly loss, maximum drawdown, post-loss cooldown, maximum leverage, execution quality, margin and net R/R. No martingale, averaging or risk increase after losses is implemented.
+- Scanner publication now separates `profitabilityAllowed` from `riskStatus`. Without an authenticated real account snapshot it returns `ACCOUNT_CONTEXT_REQUIRED`, `FILTERED`, `liveAllowed=false` and the exact risk reason instead of assuming capital.
+- The terminal adds a Risk panel with blank-by-default real account inputs. A confirmed signal is stored only after candidate, MTF, health, Profitability Filter and Risk Engine all pass; its immutable snapshot includes the full risk decision and sizing calculations.
+- `POST /api/risk` exposes the same pure engine for real integrations, is rate-limited and non-cacheable, and derives setup profitability from the current server validation cache. A client-supplied approval cannot unlock it; blocked requests return HTTP 422 with exact reasons.
+- Deterministic coverage increased from 54 to 57 tests. Exact fixtures verify cost-aware sizing, long/short liquidation symmetry, leverage/risk independence, no risk increase after losses, portfolio/loss/cooldown/execution blocks, month stability and scanner risk separation.
+- `npm run check` passed ESLint, TypeScript, all 57 tests and the production build. The exact pure-engine fixture approves `50` monetary risk and `22.7272727273` units. Production runtime returned page HTTP 200 and HTTP 422 from `/api/risk` because the real setup remains unvalidated/OOS-failed; spoofing `profitabilityApproved=true` is ignored. The arithmetic fixture is not strategy-profit evidence.
+- The real phase-6 BTCUSDT result remains `OOS_FAILED` (`-0.431R`, PF `0.487`, 0/3 folds, 0/9 stress). Consequently every real setup remains filtered before risk approval and no live strategy is claimed.
+- In-app visual automation could not attach because its runtime raised `Cannot redefine property: process`. Production HTML/API runtime checks and the Next build passed; browser automation remains an environment limitation recorded rather than silently claimed.
+
 ## Phase 6 pre-fix audit — 2026-07-14
 
 - The chronological 60/20/20 split, next-candle entry, immutable stop, stop-first ambiguity policy, funding alignment and three expanding walk-forward folds already existed, but backtest evaluation still set `multiTimeframeIncluded=false`. Historical signals therefore did not reproduce the live context/confirmation veto.
