@@ -1,5 +1,25 @@
 # Technical audit and implementation report
 
+## Phase 8 pre-fix audit — 2026-07-14
+
+- Phase 7 correctly required profitability and account-risk approval, but a future passing setup could still create a confirmed browser signal without a paper-execution stage or an explicit strategy lifecycle.
+- Signal records contained immutable analytical and risk evidence but did not record the executable price available after the signal, top-of-book paper fill, spread, latency, realized slippage, funding settlements, net paper P/L or paper-vs-OOS difference.
+- There was no rolling degradation monitor for expectancy, profit factor, win rate, drawdown, execution quality, signal frequency, feature/regime drift, data quality or OOS confidence-interval alignment.
+- Phase 8 is restricted to paper trading and degradation monitoring. Durable server persistence, authentication, live exchange orders, deployment and other phase-9 work are excluded.
+
+### Phase 8 outcome
+
+- Paper engine `2026-07-14-phase8-v1` starts only after setup-specific OOS/walk-forward/stress profitability evidence, MTF, critical data health and the independent account-risk decision all pass. It never sends an order.
+- Each paper record preserves real signal and observation timestamps, the quote available after the signal, executable bid/ask fill, spread, latency, entry/exit slippage, quantity/risk, fees, timestamped funding settlements, immutable entry/stop/target, gross/net P/L, result in R and paper-vs-OOS expectancy difference.
+- Reconciliation is immutable, conservative when stop and target occur in one observation, adverse-gap aware at a stop, deduplicates funding settlements and refuses to fabricate exact funding attribution after an offline observation gap. Incomplete funding coverage remains visible and blocks qualification.
+- The versioned qualification requires 30 completed trades across 14 days, positive expectancy, PF at least 1.10, drawdown no more than 8R, average slippage no more than 6 bps, complete funding coverage and paper expectancy inside the untouched OOS confidence interval.
+- The degradation monitor reports full and rolling expectancy/PF/win rate/drawdown/slippage/signal frequency/paper-vs-OOS metrics plus feature drift, regime coverage and current data health. It yields `DEGRADED` or `PAUSED` for worsening execution/frequency/features and pauses for negative expectancy, excessive drawdown, OOS-CI breach, uncovered regime, bad data or incomplete funding coverage.
+- The lifecycle implements all required states. A validated strategy enters `PAPER_TRADING`; a mature failing sample becomes `PAPER_FAILED`; a passing healthy sample reaches only `LIMITED_LIVE`. Direct transitions from research or validation states to `LIVE_APPROVED` are forbidden and phase 8 never sets `liveAllowed=true`.
+- The terminal adds a Paper view with lifecycle, rolling metrics, qualification gates and execution records. Signal cards are explicitly labelled PAPER and reference their paper trade. Browser-local/offline limitations are displayed rather than hidden.
+- Deterministic coverage increased from 57 to 60 tests, including exact paper execution/funding/fee arithmetic, stop-first immutability, offline funding-gap blocking, qualification, OOS alignment, negative-expectancy pause, feature drift, uncovered regime and forbidden direct live approval.
+- `npm run check` passed ESLint, TypeScript, all 60 tests and the Next.js production build. A production-server smoke check returned HTTP 200 for `/` and `/api/health`, and the rendered HTML contained the Paper navigation entry. The React/Next review found no new hook, list-key or build violations.
+- The current real strategy evidence remains `OOS_FAILED`, so no genuine paper trade is manufactured and no live strategy is claimed.
+
 ## Phase 7 pre-fix audit — 2026-07-14
 
 - The phase-6 validation decision already failed closed on setup-specific OOS, confidence, profit factor, drawdown, walk-forward, concentration, cross-market coverage, sensitivity and stress evidence, but it did not expose a versioned list of exact failed reasons and had no explicit month-dependence gate.

@@ -25,6 +25,8 @@ import { analyzeMarketRegime } from "../src/lib/market-regime.ts";
 import { buildMarketFeatures } from "../src/lib/feature-engine.ts";
 import type { Market } from "../src/lib/market.ts";
 import { conservativeCryptoCorrelationGroup, evaluateRisk, type RiskRequest } from "../src/lib/risk-engine.ts";
+import { calculatePaperMetrics, createPaperTrade, evaluateDegradation, qualifyPaperTrading, reconcilePaperTrade, type PaperBacktestReference, type PaperTrade } from "../src/lib/paper-trading.ts";
+import { canTransitionStrategy, deriveStrategyLifecycle } from "../src/lib/strategy-lifecycle.ts";
 
 const step = 900_000;
 const raw = (t: number, o: number, h: number, l: number, c: number, v = 10): RawCandle =>
@@ -675,6 +677,118 @@ test("risk engine independently blocks portfolio, loss, execution and profitabil
   assert.equal(decision.calculations.dailyDrawdownPercent, 2.5);
   assert.equal(decision.calculations.weeklyDrawdownPercent, 4.5);
   assert.equal(decision.calculations.accountDrawdownPercent, 9.0909090909);
+});
+
+test("paper trade captures real-time execution evidence and resolves stop-first without mutating its plan", () => {
+  const risk = evaluateRisk({
+    symbol: "BTCUSDT", correlationGroup: conservativeCryptoCorrelationGroup(),
+    plan: { direction: "LONG", entry: 100, stop: 98, target: 104, riskReward: 2 },
+    account: { equity: 10_000, peakEquity: 10_000, availableMargin: 5_000, leverage: 2, maintenanceMarginRate: 0.005, dailyPnl: 0, weeklyPnl: 0, consecutiveLosses: 0, lastLossAt: null, openPositions: [] },
+    profitabilityApproved: true, criticalDataHealthy: true, executionHealthy: true, observedSlippageBps: 2, now: 1_600,
+  });
+  const baseline: PaperBacktestReference = { trades: 40, expectancyR: 0.5, expectancyCiLow: 0.1, expectancyCiHigh: 0.9, profitFactor: 1.8, maxDrawdownR: 4, signalFrequencyPerDay: 1 };
+  const created = createPaperTrade({
+    id: "paper-1", symbol: "BTCUSDT", interval: "15", setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG",
+    strategyVersion: "2.2.0", parameterVersion: "phase5", signalTime: 1_000, observedAt: 1_600, expiresAt: 10_000,
+    plan: { entry: 100, stop: 98, target: 104 }, quotePrice: 100, bestBid: 99.95, bestAsk: 100.05,
+    profitabilityApproved: true, riskDecision: risk, dataHealthy: true,
+    featureSnapshot: { regime: "TREND_UP", atrPercent: 1, relativeVolume: 1.2, score: 80, dataQuality: 95 }, backtestReference: baseline,
+  });
+  assert.deepEqual(created.reasons, []);
+  const trade = created.trade!;
+  assert.equal(trade.availablePriceAfterSignal, 100);
+  assert.equal(trade.fillPrice, 100.05);
+  assert.ok(Math.abs(trade.spreadBps - 10) < 1e-9);
+  assert.ok(Math.abs(trade.entrySlippageBps - 5) < 1e-9);
+  assert.equal(trade.entryLatencyMs, 600);
+  assert.deepEqual(trade.immutablePlan, { entry: 100, stop: 98, target: 104 });
+  const resolved = reconcilePaperTrade(trade, {
+    timestamp: 2_000, candle: { o: 100, h: 105, l: 97, c: 103 }, bestBid: 97.9, bestAsk: 98,
+    dataHealthy: true, funding: [{ timestamp: 1_800, rate: 0.0001, markPrice: 100 }],
+  });
+  assert.equal(trade.status, "OPEN");
+  assert.equal(resolved.status, "STOPPED");
+  assert.equal(resolved.exitPrice, 97.9);
+  assert.deepEqual(resolved.immutablePlan, trade.immutablePlan);
+  assert.equal(resolved.fundingSettlements.length, 1);
+  const expectedGross = (97.9 - 100.05) * trade.quantity;
+  const expectedExitFee = 97.9 * trade.quantity * 6 / 10_000;
+  const expectedFunding = 100 * trade.quantity * 0.0001;
+  assert.ok(Math.abs(resolved.grossPnl! - expectedGross) < 1e-9);
+  assert.ok(Math.abs(resolved.netPnl! - (expectedGross - trade.entryFee - expectedExitFee - expectedFunding)) < 1e-9);
+  assert.equal(reconcilePaperTrade(resolved, { timestamp: 3_000, candle: { o: 1, h: 1, l: 1, c: 1 }, bestBid: 1, bestAsk: 1, dataHealthy: true, funding: [] }), resolved);
+  const afterOfflineGap = reconcilePaperTrade(trade, {
+    timestamp: 302_000, candle: { o: 100, h: 101, l: 99, c: 100 }, bestBid: 99.95, bestAsk: 100.05,
+    dataHealthy: true, funding: [],
+  });
+  assert.equal(afterOfflineGap.fundingCoverageComplete, false);
+  assert.equal(calculatePaperMetrics([afterOfflineGap], 302_000).incompleteFundingTrades, 1);
+  assert.equal(qualifyPaperTrading(calculatePaperMetrics([afterOfflineGap], 302_000), baseline).gates.find((gate) => gate.gate === "funding-coverage")?.passed, false);
+  assert.equal(evaluateDegradation({ trades: [afterOfflineGap], baseline, now: 302_000, dataHealthy: true, dataQuality: 95, currentRegime: "TREND_UP", researchedRegimes: ["TREND_UP"] }).status, "PAUSED");
+  const unhealthy = reconcilePaperTrade(trade, { timestamp: 2_000, candle: { o: 100, h: 105, l: 97, c: 103 }, bestBid: 97.9, bestAsk: 98, dataHealthy: false, funding: [] });
+  assert.equal(unhealthy.status, "OPEN");
+  assert.equal(unhealthy.fundingCoverageComplete, false);
+});
+
+test("paper qualification and degradation monitoring enforce sample, OOS, drift and pause gates", () => {
+  const baseline: PaperBacktestReference = { trades: 60, expectancyR: 0.5, expectancyCiLow: 0.1, expectancyCiHigh: 0.9, profitFactor: 1.8, maxDrawdownR: 4, signalFrequencyPerDay: 1 };
+  const start = 1_700_000_000_000;
+  const trades = Array.from({ length: 30 }, (_, index) => ({
+    id: `paper-${index}`, symbol: "BTCUSDT", interval: "15", setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG",
+    strategyVersion: "2.2.0", parameterVersion: "phase5", paperVersion: "2026-07-14-phase8-v1",
+    status: index % 2 ? "STOPPED" : "TARGET_REACHED", signalTime: start + index * 86_400_000, observedAt: start + index * 86_400_000 + 100,
+    lastObservedAt: start + index * 86_400_000 + 5_000, fundingCoverageComplete: true,
+    expiresAt: start + index * 86_400_000 + 10_000, immutablePlan: { entry: 100, stop: 98, target: 104 }, availablePriceAfterSignal: 100,
+    fillPrice: 100, quantity: 1, riskAmount: 2, spreadBps: 2, entryLatencyMs: 100, entrySlippageBps: 1, exitSlippageBps: 1,
+    feeBpsPerSide: 6, entryFee: 0.06, exitFee: 0.06, fundingCost: 0, fundingSettlements: [], grossPnl: index % 2 ? -1 : 3,
+    netPnl: index % 2 ? -1 : 3, resultR: index % 2 ? -0.5 : 1.5, paperVsBacktestR: index % 2 ? -1 : 1,
+    exitTime: start + index * 86_400_000 + 5_000, exitPrice: index % 2 ? 98 : 104,
+    featureSnapshot: { regime: "TREND_UP", atrPercent: 1, relativeVolume: 1.2, score: 80, dataQuality: 95 }, backtestReference: baseline,
+  })) as PaperTrade[];
+  const now = start + 30 * 86_400_000;
+  const metrics = calculatePaperMetrics(trades, now);
+  assert.deepEqual(calculatePaperMetrics([...trades].reverse(), now), metrics);
+  const qualification = qualifyPaperTrading(metrics, baseline);
+  assert.equal(metrics.completedTrades, 30);
+  assert.equal(metrics.expectancyR, 0.5);
+  assert.equal(qualification.passed, true);
+  const healthy = evaluateDegradation({ trades, baseline, now, dataHealthy: true, dataQuality: 95, currentRegime: "TREND_UP", researchedRegimes: ["TREND_UP"] });
+  assert.equal(healthy.status, "HEALTHY");
+  const lifecycle = deriveStrategyLifecycle({ validationStatus: "WALK_FORWARD_PASSED", profitabilityApproved: true, qualification, degradation: healthy });
+  assert.equal(lifecycle.status, "LIMITED_LIVE");
+  assert.equal(lifecycle.liveAllowed, false);
+  const negative = trades.map((trade, index) => index >= 10 ? { ...trade, resultR: -1, paperVsBacktestR: -1.5, status: "STOPPED" as const } : trade);
+  const paused = evaluateDegradation({ trades: negative, baseline, now, dataHealthy: true, dataQuality: 95, currentRegime: "TREND_UP", researchedRegimes: ["TREND_UP"] });
+  assert.equal(paused.status, "PAUSED");
+  assert.equal(evaluateDegradation({ trades: [...negative].reverse(), baseline, now, dataHealthy: true, dataQuality: 95, currentRegime: "TREND_UP", researchedRegimes: ["TREND_UP"] }).status, "PAUSED");
+  assert.ok(paused.reasons.some((reason) => reason.includes("expectancy")));
+  const drifted = trades.map((trade, index) => index < 15 ? trade : { ...trade, featureSnapshot: { ...trade.featureSnapshot, atrPercent: 3, relativeVolume: 3, score: 30 } });
+  const degraded = evaluateDegradation({ trades: drifted, baseline, now, dataHealthy: true, dataQuality: 95, currentRegime: "TREND_UP", researchedRegimes: ["TREND_UP"] });
+  assert.equal(degraded.status, "DEGRADED");
+  assert.ok(degraded.featureDriftScore! > 0.35);
+  assert.equal(deriveStrategyLifecycle({ validationStatus: "WALK_FORWARD_PASSED", profitabilityApproved: true, qualification, degradation: degraded }).status, "DEGRADED");
+  const aboveOos = trades.map((trade) => ({ ...trade, status: "TARGET_REACHED" as const, resultR: 1.5, paperVsBacktestR: 1 }));
+  const aboveOosMetrics = calculatePaperMetrics(aboveOos, now);
+  const aboveOosDegradation = evaluateDegradation({ trades: aboveOos, baseline, now, dataHealthy: true, dataQuality: 95, currentRegime: "TREND_UP", researchedRegimes: ["TREND_UP"] });
+  assert.equal(aboveOosDegradation.status, "DEGRADED");
+  assert.equal(deriveStrategyLifecycle({ validationStatus: "WALK_FORWARD_PASSED", profitabilityApproved: true, qualification: qualifyPaperTrading(aboveOosMetrics, baseline), degradation: aboveOosDegradation }).status, "DEGRADED");
+  const uncovered = evaluateDegradation({ trades, baseline, now, dataHealthy: true, dataQuality: 95, currentRegime: "RANGE", researchedRegimes: ["TREND_UP"] });
+  assert.equal(uncovered.status, "PAUSED");
+});
+
+test("strategy lifecycle requires paper trading and never auto-approves live", () => {
+  assert.equal(canTransitionStrategy("RESEARCH", "LIVE_APPROVED"), false);
+  assert.equal(canTransitionStrategy("WALK_FORWARD_PASSED", "LIVE_APPROVED"), false);
+  assert.equal(canTransitionStrategy("LIMITED_LIVE", "LIVE_APPROVED"), true);
+  const incomplete = deriveStrategyLifecycle({
+    validationStatus: "WALK_FORWARD_PASSED", profitabilityApproved: true,
+    qualification: { passed: false, gates: [{ gate: "paper-sample", passed: false, reason: "0/30" }, { gate: "observation-period", passed: false, reason: "0/14" }] },
+    degradation: { version: "phase8", status: "HEALTHY", reasons: [], metrics: {} as never, rolling: {} as never, featureDriftScore: null, regimeCovered: true, dataHealthy: true },
+  });
+  assert.equal(incomplete.status, "PAPER_TRADING");
+  assert.equal(incomplete.liveAllowed, false);
+  const failed = deriveStrategyLifecycle({ ...{ validationStatus: "OOS_FAILED" as const, profitabilityApproved: false, qualification: { passed: false, gates: [] }, degradation: { version: "phase8", status: "HEALTHY" as const, reasons: [], metrics: {} as never, rolling: {} as never, featureDriftScore: null, regimeCovered: true, dataHealthy: true } } });
+  assert.equal(failed.status, "OOS_FAILED");
 });
 
 test("market structure emits timestamped explainable movement states", () => {

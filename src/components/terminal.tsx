@@ -6,6 +6,7 @@ import {
   ScannerView,
   SignalsView,
   RiskView,
+  PaperTradingView,
   type RiskAccountDraft,
   type SignalRecord,
 } from "@/components/terminal-views";
@@ -15,7 +16,7 @@ import { MultiTimeframePanel } from "@/components/multi-timeframe-panel";
 import { WhyPriceMoving } from "@/components/why-price-moving";
 import type { AdvancedBacktestResult, BacktestMetrics } from "@/lib/backtest-engine";
 import { detectLiquidityLevels, type LiquidityLevel } from "@/lib/liquidity-analysis";
-import type { ProfitabilityDecision } from "@/lib/strategy-validation";
+import type { ProfitabilityDecision, SetupEligibility } from "@/lib/strategy-validation";
 import { explainMarket } from "@/lib/market-explanation";
 import type { MultiTimeframeAnalysis } from "@/lib/multi-timeframe";
 import {
@@ -28,18 +29,21 @@ import {
   parseCandles,
   type Candle,
   type Market,
+  type MarketRegime,
 } from "@/lib/market";
 import {
   useBybitStream,
   type StreamEvent,
   type StreamStatus,
 } from "@/hooks/use-bybit-stream";
-import { INTERVAL_MS, STRATEGY, type SupportedInterval } from "@/lib/strategy-config";
+import { INTERVAL_MS, PAPER_TRADING_CONFIG, STRATEGY, type SupportedInterval } from "@/lib/strategy-config";
 import { createBrowserSignalRepository, reconcileSignals } from "@/lib/signal-store";
 import { mergeMarketSnapshots } from "@/lib/market-state";
 import { conservativeCryptoCorrelationGroup, evaluateRisk, type AccountRiskState } from "@/lib/risk-engine";
+import { calculatePaperMetrics, createPaperTrade, evaluateDegradation, qualifyPaperTrading, reconcilePaperTrade, type PaperBacktestReference, type PaperTrade } from "@/lib/paper-trading";
+import { deriveStrategyLifecycle } from "@/lib/strategy-lifecycle";
 
-const tabs = ["Terminal", "Scanner", "Signals", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
+const tabs = ["Terminal", "Scanner", "Signals", "Paper", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
 const timeframes = [
   ["1", "1m"],
   ["5", "5m"],
@@ -77,7 +81,8 @@ type ValidationPayload = {
   };
 };
 
-const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v6");
+const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v7");
+const paperRepository = createBrowserSignalRepository<PaperTrade>("axiom-flow:paper:v1");
 const emptyRiskAccount: RiskAccountDraft = {
   equity: "", peakEquity: "", availableMargin: "", leverage: "", maintenanceMarginPercent: "",
   dailyPnl: "", weeklyPnl: "", consecutiveLosses: "", lastLossAt: "", observedSlippageBps: "",
@@ -86,16 +91,29 @@ const emptyRiskAccount: RiskAccountDraft = {
 function accountRiskState(draft: RiskAccountDraft, records: SignalRecord[]): AccountRiskState | null {
   const required = [draft.equity, draft.peakEquity, draft.availableMargin, draft.leverage, draft.maintenanceMarginPercent, draft.dailyPnl, draft.weeklyPnl, draft.consecutiveLosses, draft.observedSlippageBps];
   if (required.some((value) => value.trim() === "")) return null;
-  if (records.some((record) => record.status === "CONFIRMED" || record.status === "ACTIVE")) return null;
   const consecutiveLosses = Number(draft.consecutiveLosses);
   const lastLossAt = draft.lastLossAt ? new Date(draft.lastLossAt).getTime() : null;
   if (consecutiveLosses >= 3 && !lastLossAt) return null;
   const state: AccountRiskState = {
     equity: Number(draft.equity), peakEquity: Number(draft.peakEquity), availableMargin: Number(draft.availableMargin),
     leverage: Number(draft.leverage), maintenanceMarginRate: Number(draft.maintenanceMarginPercent) / 100,
-    dailyPnl: Number(draft.dailyPnl), weeklyPnl: Number(draft.weeklyPnl), consecutiveLosses, lastLossAt, openPositions: [],
+    dailyPnl: Number(draft.dailyPnl), weeklyPnl: Number(draft.weeklyPnl), consecutiveLosses, lastLossAt,
+    openPositions: records.filter((record) => record.status === "CONFIRMED" || record.status === "ACTIVE").map((record) => ({
+      symbol: record.symbol, direction: record.direction, quantity: record.riskDecision.calculations.positionSize,
+      entry: record.price, currentPrice: record.price, stop: record.stop, correlationGroup: conservativeCryptoCorrelationGroup(),
+    })),
   };
   return Object.values(state).slice(0, 8).every((value) => value === null || typeof value === "number" && Number.isFinite(value)) ? state : null;
+}
+
+function paperBacktestReference(decision: SetupEligibility, from: number, to: number): PaperBacktestReference {
+  const metrics = decision.metrics.outOfSample;
+  const days = Math.max(1 / 24, (to - from) / 86_400_000);
+  return {
+    trades: metrics.trades, expectancyR: metrics.expectancyR, expectancyCiLow: metrics.expectancyCiLow,
+    expectancyCiHigh: metrics.expectancyCiHigh, profitFactor: metrics.profitFactor, maxDrawdownR: metrics.maxDrawdownR,
+    signalFrequencyPerDay: metrics.trades / days,
+  };
 }
 
 export function LegacyCandleChart({
@@ -218,6 +236,7 @@ export default function Terminal() {
     [latency, setLatency] = useState(0),
     [tab, setTab] = useState<(typeof tabs)[number]>("Terminal"),
     [signals, setSignals] = useState<SignalRecord[]>(() => signalRepository.load()),
+    [paperTrades, setPaperTrades] = useState<PaperTrade[]>(() => paperRepository.load()),
     [riskAccount, setRiskAccount] = useState<RiskAccountDraft>(emptyRiskAccount),
     [mtfLevels, setMtfLevels] = useState<LiquidityLevel[]>([]),
     [mtfAnalysis, setMtfAnalysis] = useState<MultiTimeframeAnalysis | null>(null),
@@ -228,10 +247,15 @@ export default function Terminal() {
   const requestRef = useRef<AbortController | null>(null);
   const streamStatusRef = useRef<StreamStatus>("connecting");
   const signalsRef = useRef<SignalRecord[]>(signals);
+  const paperTradesRef = useRef<PaperTrade[]>(paperTrades);
   useEffect(() => {
     signalRepository.save(signals.slice(0, 200));
     signalsRef.current = signals;
   }, [signals]);
+  useEffect(() => {
+    paperRepository.save(paperTrades.slice(0, 500));
+    paperTradesRef.current = paperTrades;
+  }, [paperTrades]);
   const load = useCallback(async () => {
     requestRef.current?.abort();
     const controller = new AbortController();
@@ -268,6 +292,54 @@ export default function Terminal() {
         executionHealthy: streamStatusRef.current !== "stale" && streamStatusRef.current !== "error",
         observedSlippageBps: Number(riskAccount.observedSlippageBps),
       }) : null;
+      const bestBid = Number(nextMarket.orderbook.b[0]?.[0]);
+      const bestAsk = Number(nextMarket.orderbook.a[0]?.[0]);
+      const observedCandle = normalizeCandles(nextMarket.klines, interval, nextMarket.receivedAt, false).candles.at(-1);
+      if (observedCandle && Number.isFinite(bestBid) && Number.isFinite(bestAsk) && bestBid > 0 && bestAsk >= bestBid) {
+        const markPrice = Number(nextMarket.ticker.markPrice || nextMarket.ticker.lastPrice);
+        const observation = {
+          timestamp: nextMarket.receivedAt,
+          candle: observedCandle,
+          bestBid,
+          bestAsk,
+          dataHealthy: nextCriticalHealth.passed,
+          funding: nextMarket.funding.map((point) => ({ timestamp: Number(point.fundingRateTimestamp), rate: Number(point.fundingRate), markPrice }))
+            .filter((point) => Number.isFinite(point.timestamp) && Number.isFinite(point.rate) && Number.isFinite(point.markPrice) && point.markPrice > 0 &&
+              Math.abs(nextMarket.receivedAt - point.timestamp) <= PAPER_TRADING_CONFIG.maximumObservationGapMs),
+        };
+        const reconciled = paperTradesRef.current.map((trade) => trade.symbol === symbol && trade.interval === interval ? reconcilePaperTrade(trade, observation) : trade);
+        paperTradesRef.current = reconciled;
+        setPaperTrades(reconciled);
+      }
+      const dataQuality = Math.max(0, 100 - nextMarket.degraded.length * 12 - (nextMarket.status === "live" ? 0 : 20));
+      const baseline = setupDecision && validationEvidence
+        ? paperBacktestReference(setupDecision, validationEvidence.evidence.outOfSample.from, validationEvidence.evidence.outOfSample.to)
+        : null;
+      const setupPaperTrades = candidate ? paperTradesRef.current.filter((trade) => trade.symbol === symbol && trade.interval === interval && trade.setup === candidate.setup && trade.strategyVersion === STRATEGY.version && trade.parameterVersion === STRATEGY.parameterVersion) : [];
+      const researchedRegimes = validationEvidence ? Object.entries(validationEvidence.evidence.byRegime)
+        .filter(([, metrics]) => metrics.trades > 0).map(([regime]) => regime as MarketRegime) : [];
+      const paperDegradation = candidate && baseline ? evaluateDegradation({
+        trades: setupPaperTrades, baseline, now: nextMarket.receivedAt,
+        dataHealthy: nextCriticalHealth.passed && streamStatusRef.current !== "stale" && streamStatusRef.current !== "error",
+        dataQuality, currentRegime: candidate.regime, researchedRegimes,
+      }) : null;
+      const paperQualification = baseline ? qualifyPaperTrading(calculatePaperMetrics(setupPaperTrades, nextMarket.receivedAt), baseline) : null;
+      const strategyLifecycle = setupDecision && paperDegradation && paperQualification ? deriveStrategyLifecycle({
+        validationStatus: setupDecision.status, profitabilityApproved: setupDecision.liveAllowed,
+        qualification: paperQualification, degradation: paperDegradation,
+      }) : null;
+      const paperId = candidate && nextAnalysis ? `paper-${symbol}-${interval}-${nextAnalysis.last.t}-${candidate.setup}` : "";
+      const paperCreation = candidate && nextAnalysis && livePlan && liveRiskDecision && baseline ? createPaperTrade({
+        id: paperId, symbol, interval, setup: candidate.setup, direction: candidate.direction,
+        strategyVersion: STRATEGY.version, parameterVersion: STRATEGY.parameterVersion,
+        signalTime: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval], observedAt: nextMarket.receivedAt,
+        expiresAt: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval] * (STRATEGY.maxHoldingCandles + 1),
+        plan: livePlan, quotePrice: Number(nextMarket.ticker.lastPrice), bestBid, bestAsk,
+        profitabilityApproved: setupDecision?.liveAllowed === true, riskDecision: liveRiskDecision,
+        dataHealthy: nextCriticalHealth.passed && streamStatusRef.current !== "stale" && streamStatusRef.current !== "error",
+        featureSnapshot: { regime: candidate.regime, atrPercent: nextAnalysis.atr / nextAnalysis.last.c * 100, relativeVolume: nextAnalysis.volRatio, score: candidate.score, dataQuality },
+        backtestReference: baseline,
+      }) : null;
       setSignals((current) => reconcileSignals(
         current,
         symbol,
@@ -287,8 +359,11 @@ export default function Terminal() {
         nextCriticalHealth.passed &&
         streamStatusRef.current !== "stale" &&
         streamStatusRef.current !== "error" &&
-        liveRiskDecision?.allowed === true
+        liveRiskDecision?.allowed === true &&
+        paperCreation?.trade &&
+        (strategyLifecycle?.status === "PAPER_TRADING" || strategyLifecycle?.status === "LIMITED_LIVE")
       ) {
+        const createdPaperTrade = paperCreation.trade;
         const id = `${symbol}-${interval}-${nextAnalysis.last.t}-${nextAnalysis.signal}`;
         const currentMtfLevels = mtfAnalysis?.symbol === symbol ? mtfLevels : [];
         const signalLevels = [...detectLiquidityLevels(nextCandles, interval, nextMarket, 16), ...currentMtfLevels];
@@ -315,6 +390,12 @@ export default function Terminal() {
         const signalScore = Math.round(signalExplanation?.scoreComponents.reduce((sum, component) => sum + component.contribution, 0) ?? candidate.score);
         const outOfSampleTrades = validationEvidence.evidence.outOfSample.tradeLog;
         const averageRiskReward = outOfSampleTrades.length ? outOfSampleTrades.reduce((sum, trade) => sum + Math.abs(trade.target - trade.entry) / Math.abs(trade.entry - trade.stop), 0) / outOfSampleTrades.length : 0;
+        setPaperTrades((current) => {
+          if (paperTradesRef.current.some((trade) => trade.id === createdPaperTrade.id)) return current;
+          const next = [createdPaperTrade, ...paperTradesRef.current].slice(0, 500);
+          paperTradesRef.current = next;
+          return next;
+        });
         setSignals((current) =>
           current.some((item) => item.id === id)
             ? current
@@ -375,6 +456,8 @@ export default function Terminal() {
                     byDirection: Object.fromEntries(Object.entries(validationEvidence.evidence.byDirection).map(([name, metrics]) => [name, metricEvidence(metrics)])),
                   },
                   riskDecision: liveRiskDecision,
+                  paperTradeId: createdPaperTrade.id,
+                  strategyLifecycleStatus: strategyLifecycle.status,
                 },
                 ...current,
               ].slice(0, 50),
@@ -531,6 +614,22 @@ export default function Terminal() {
     executionHealthy: stream.status !== "stale" && stream.status !== "error",
     observedSlippageBps: Number(riskAccount.observedSlippageBps),
   }) : null;
+  const activeDataQuality = Math.max(0, 100 - (activeMarket?.degraded.length ?? 0) * 12 - (activeMarket?.status === "live" ? 0 : 20));
+  const activePaperBaseline = activeSetupDecision && profitabilityEvidence
+    ? paperBacktestReference(activeSetupDecision, profitabilityEvidence.evidence.outOfSample.from, profitabilityEvidence.evidence.outOfSample.to)
+    : null;
+  const activePaperTrades = analysis?.candidate ? paperTrades.filter((trade) => trade.symbol === symbol && trade.interval === interval && trade.setup === analysis.candidate!.setup && trade.strategyVersion === STRATEGY.version && trade.parameterVersion === STRATEGY.parameterVersion) : [];
+  const activeResearchedRegimes = profitabilityEvidence ? Object.entries(profitabilityEvidence.evidence.byRegime)
+    .filter(([, metrics]) => metrics.trades > 0).map(([regime]) => regime as MarketRegime) : [];
+  const activeDegradation = analysis?.candidate && activePaperBaseline ? evaluateDegradation({
+    trades: activePaperTrades, baseline: activePaperBaseline, dataHealthy: criticalHealth.passed && stream.status !== "stale" && stream.status !== "error",
+    dataQuality: activeDataQuality, currentRegime: analysis.candidate.regime, researchedRegimes: activeResearchedRegimes,
+  }) : null;
+  const activePaperQualification = activePaperBaseline ? qualifyPaperTrading(calculatePaperMetrics(activePaperTrades), activePaperBaseline) : null;
+  const activeStrategyLifecycle = activeSetupDecision && activeDegradation && activePaperQualification ? deriveStrategyLifecycle({
+    validationStatus: activeSetupDecision.status, profitabilityApproved: activeSetupDecision.liveAllowed,
+    qualification: activePaperQualification, degradation: activeDegradation,
+  }) : null;
   const signalQualified = Boolean(
     analysis?.candidate?.accepted &&
       activeSetupDecision?.liveAllowed &&
@@ -540,7 +639,8 @@ export default function Terminal() {
       criticalHealth.passed &&
       stream.status !== "stale" &&
       stream.status !== "error" &&
-      activeRiskDecision?.allowed,
+      activeRiskDecision?.allowed &&
+      (activeStrategyLifecycle?.status === "PAPER_TRADING" || activeStrategyLifecycle?.status === "LIMITED_LIVE"),
   );
   const signalBlockReason = !analysis?.candidate
     ? ""
@@ -558,9 +658,13 @@ export default function Terminal() {
                 ? `${analysis.candidate.setup} ${activeSetupDecision.status}: ${activeSetupDecision.failedReasons.slice(0, 3).join(" · ")}`
                 : !activeRiskDecision
                   ? "Risk Engine: complete the real account snapshot; live publication is disabled."
-                  : !activeRiskDecision.allowed
-                    ? `Risk Engine: ${activeRiskDecision.reasons.slice(0, 3).join(" · ")}`
-                    : "All profitability and risk gates passed.";
+                : !activeRiskDecision.allowed
+                  ? `Risk Engine: ${activeRiskDecision.reasons.slice(0, 3).join(" · ")}`
+                  : !activeStrategyLifecycle
+                    ? "Paper lifecycle evidence is unavailable; live publication remains disabled."
+                    : activeStrategyLifecycle.status !== "PAPER_TRADING" && activeStrategyLifecycle.status !== "LIMITED_LIVE"
+                      ? `${activeStrategyLifecycle.status}: ${activeStrategyLifecycle.reasons.slice(0, 3).join(" · ")}`
+                      : "Eligible for paper observation only; live publication remains disabled.";
   const liveAsks =
     analysis?.asks ??
     activeMarket?.orderbook.a.map((item) => [+item[0], +item[1]]) ??
@@ -680,13 +784,13 @@ export default function Terminal() {
                 <div>
                   <small>SIGNAL SCORE</small>
                   <b>
-                    {signalQualified ? "QUALITY GATES PASSED" : "WAITING"}
+                    {signalQualified ? "PAPER GATES PASSED" : "WAITING"}
                   </b>
                   <p>Rule-based confluence model</p>
                 </div>
               </div>
               <div className="signal" title={analysis?.candidate && !signalQualified ? signalBlockReason : undefined}>
-                <small>ACTIVE SCENARIO</small>
+                <small>PAPER SCENARIO</small>
                 <b>
                   {analysis?.candidate && !signalQualified
                     ? `FILTERED · ${analysis.candidate.setup}`
@@ -700,7 +804,7 @@ export default function Terminal() {
                         ? `MTF: ${activeMtf.verdict}. ${activeMtf.reasons.slice(0, 2).join(" · ")}`
                       : signalBlockReason
                     : signalQualified
-                      ? `Closed-candle setup confirmed. ${activeSetupDecision?.status}; setup OOS expectancy ${activeSetupDecision?.metrics.outOfSample.expectancyR.toFixed(3)}R.`
+                      ? `Paper observation eligible. ${activeStrategyLifecycle?.status}; no live order is authorized.`
                       : `No supported setup on the latest closed candle. Manual report: ${validationVerdict ?? "NOT RUN"}.`}
                 </p>
               </div>
@@ -725,6 +829,10 @@ export default function Terminal() {
                 <p>
                   <span>POSITION SIZE</span>
                   <b>{activeRiskDecision ? activeRiskDecision.calculations.positionSize.toFixed(6) : "—"}</b>
+                </p>
+                <p>
+                  <span>LIFECYCLE</span>
+                  <b>{activeStrategyLifecycle?.status ?? "NOT READY"}</b>
                 </p>
               </div>
             </div>
@@ -783,6 +891,7 @@ export default function Terminal() {
             />
           )}{" "}
           {tab === "Signals" && <SignalsView records={signals} />}{" "}
+          {tab === "Paper" && <PaperTradingView trades={paperTrades} lifecycle={activeStrategyLifecycle} degradation={activeDegradation} qualification={activePaperQualification} />}{" "}
           {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} />}{" "}
           {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} />}{" "}
           {tab === "Risk" && <RiskView draft={riskAccount} decision={activeRiskDecision} onChange={(field, value) => setRiskAccount((current) => ({ ...current, [field]: value }))} />}{" "}

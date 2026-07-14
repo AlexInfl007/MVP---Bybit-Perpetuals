@@ -200,6 +200,32 @@ export const RISK_CONFIG = {
   maximumObservedSlippageBps: 10,
 } as const;
 
+export const PAPER_TRADING_CONFIG = {
+  version: "2026-07-14-phase8-v1",
+  minimumCompletedTrades: 30,
+  minimumObservationDays: 14,
+  minimumExpectancyR: 0,
+  minimumProfitFactor: 1.1,
+  maximumDrawdownR: 8,
+  maximumAverageSlippageBps: 6,
+  maximumEntryDriftR: 0.5,
+  maximumObservationGapMs: 5 * 60_000,
+} as const;
+
+export const DEGRADATION_CONFIG = {
+  version: "2026-07-14-phase8-v1",
+  rollingTrades: 20,
+  minimumTradesForDecision: 10,
+  maximumDrawdownVsOosMultiplier: 1.25,
+  maximumSlippageVsModelMultiplier: 1.5,
+  pauseSlippageVsModelMultiplier: 2,
+  minimumSignalFrequencyRatio: 0.5,
+  maximumSignalFrequencyRatio: 2,
+  minimumFrequencyObservationDays: 7,
+  maximumFeatureDriftScore: 0.35,
+  minimumDataQuality: 70,
+} as const;
+
 export function isSupportedSymbol(value: string): value is SupportedSymbol {
   return (SUPPORTED_SYMBOLS as readonly string[]).includes(value);
 }
