@@ -4,17 +4,14 @@ import { classifyRegime, detectCandidate, normalizeCandles, type Candle, type Se
 import { fetchHistoricalCandles, type HistoryPurpose } from "@/lib/historical-data";
 import { buildMultiTimeframeAnalysis } from "@/lib/multi-timeframe";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
+import { finalizeScannerRows, summarizeScannerDiagnostics, type ScannerCandidateRow } from "@/lib/scanner-route";
 import { DATA_WINDOWS, SUPPORTED_SYMBOLS, TIMEFRAME_PLANS, isSupportedInterval, type SupportedInterval, type SupportedSymbol } from "@/lib/strategy-config";
 import { getCachedValidation, validationCacheKey } from "@/lib/validation-cache";
 import { listCachedValidations } from "@/lib/validation-cache";
 import { evaluateProfitability } from "@/lib/strategy-validation";
 
 type ScanTask = { symbol: SupportedSymbol; interval: SupportedInterval };
-type ScanRow = {
-  symbol: string; interval: SupportedInterval; price?: number; regime?: string; lower?: number; upper?: number;
-  candidate: null | { setup: SetupId; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> };
-  validationStatus?: string; validationFailedGates?: string[]; mtfStatus?: "aligned" | "mixed" | "conflict"; mtfReasons?: string[]; liveAllowed: boolean; closedThrough?: number; error: string | null;
-};
+type ScanRow = ScannerCandidateRow & { interval: SupportedInterval; candidate: null | { setup: SetupId; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> } };
 
 export async function GET(request: NextRequest) {
   const rate = consumeRateLimit(requestKey(request, "scanner"), 12, 60_000);
@@ -24,34 +21,8 @@ export async function GET(request: NextRequest) {
   const tasks: ScanTask[] = SUPPORTED_SYMBOLS.flatMap((symbol) => intervals.map((interval) => ({ symbol, interval })));
   try {
     const rawRows = await mapConcurrent(tasks, 4, scanMarket);
-    const rows = rawRows.map((row) => row.candidate
-      ? { ...row, liveAllowed: row.liveAllowed && row.mtfStatus !== "conflict" }
-      : { ...row, mtfStatus: "mixed" as const, mtfReasons: row.mtfReasons ?? ["No supported formation on the latest closed candle"] });
-    const diagnostics = rows.reduce((counts, row) => {
-      counts.scanned += 1;
-      if (row.error) counts.dataUnavailable += 1;
-      else if (!row.candidate) counts.noFormation += 1;
-      else {
-        counts.potentialSetups += 1;
-        if (!row.candidate.accepted) counts.qualityRejected += 1;
-        if (row.candidate.rejectionReasons.some((reason) => reason.startsWith("risk:"))) counts.poorRiskReward += 1;
-        if (row.candidate.rejectionReasons.some((reason) => reason.startsWith("volume:"))) counts.weakVolume += 1;
-        if (row.candidate.rejectionReasons.some((reason) => reason.startsWith("regime:"))) counts.regimeMismatch += 1;
-        const volatilityReason = row.candidate.rejectionReasons.find((reason) => reason.startsWith("volatility:"));
-        if (volatilityReason) {
-          const atrPercent = Number(volatilityReason.match(/ATR ([\d.]+)%/)?.[1] || 0);
-          if (atrPercent > 4) counts.excessiveVolatility += 1;
-          else counts.insufficientVolatility += 1;
-        }
-        if (row.mtfStatus === "conflict") counts.higherTimeframeConflict += 1;
-        if (row.validationStatus === "NOT_VALIDATED") counts.strategyNotValidated += 1;
-        if (row.validationStatus === "OOS_FAILED" || row.validationStatus === "UNSTABLE") counts.backtestRejected += 1;
-        if (!row.liveAllowed) counts.profitabilityFiltered += 1;
-        if (row.candidate.accepted && row.mtfStatus !== "conflict") counts.confirmedCandidates += 1;
-        if (row.liveAllowed) counts.liveEligible += 1;
-      }
-      return counts;
-    }, { scanned: 0, potentialSetups: 0, noFormation: 0, qualityRejected: 0, confirmedCandidates: 0, dataUnavailable: 0, higherTimeframeConflict: 0, weakVolume: 0, weakOiConfirmation: 0, poorRiskReward: 0, regimeMismatch: 0, excessiveVolatility: 0, insufficientVolatility: 0, strategyNotValidated: 0, backtestRejected: 0, profitabilityFiltered: 0, liveEligible: 0 });
+    const rows = finalizeScannerRows(rawRows);
+    const diagnostics = summarizeScannerDiagnostics(rows);
     return NextResponse.json({ generatedAt: Date.now(), intervals, rows, diagnostics }, {
       headers: { "Cache-Control": "private, max-age=15, stale-while-revalidate=30" },
     });

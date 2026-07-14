@@ -2,10 +2,11 @@
 import { useEffect, useState } from "react";
 import type { Analysis, Candle, Market, MarketRegime, PipelineStage, SetupId } from "@/lib/market";
 import type { ExplanationScoreComponent } from "@/lib/market-explanation";
-import { formatPrice, normalizeCandles } from "@/lib/market";
+import { formatPrice } from "@/lib/market";
 import type { StreamStatus } from "@/hooks/use-bybit-stream";
 import { STRATEGY } from "@/lib/strategy-config";
 import type { SignalStatus } from "@/lib/signal-store";
+import { deriveDataHealthRows, formatAge, getMarketSourceTimestamp, type CacheHealthSnapshot } from "@/lib/data-health";
 export type { SignalStatus } from "@/lib/signal-store";
 
 export type SignalRecord = {
@@ -129,7 +130,7 @@ export function DiagnosticsView({ analysis }: { analysis: Analysis | null }) {
 
 export function DataHealthView({ market, streamStatus }: { market: Market | null; streamStatus: StreamStatus }) {
   const [now, setNow] = useState(0);
-  const [cacheHealth, setCacheHealth] = useState<{ symbol: string; interval: string; history: { storage: string; candles: number; updatedAt: number | null; oldestTimestamp: number | null; newestTimestamp: number | null }; validation: { storage: string; entries: number; ttlMs: number; exact: { calculatedAt: number; status: string; liveAllowed: boolean; candles: number } | null } } | null>(null);
+  const [cacheHealth, setCacheHealth] = useState<CacheHealthSnapshot | null>(null);
   const marketSymbol = market?.symbol;
   const marketInterval = market?.interval;
   useEffect(() => {
@@ -148,21 +149,16 @@ export function DataHealthView({ market, streamStatus }: { market: Market | null
   }, [marketSymbol, marketInterval]);
   const activeCacheHealth = cacheHealth && cacheHealth.symbol === marketSymbol && cacheHealth.interval === marketInterval ? cacheHealth : null;
   const entries = Object.entries(market?.health ?? {});
-  const normalized = market ? normalizeCandles(market.klines, market.interval, market.receivedAt, false) : null;
-  const closed = market ? normalizeCandles(market.klines, market.interval, market.receivedAt, true).candles : [];
-  const derived = market ? [
-    ["REST SNAPSHOT DELAY", now ? `${Math.max(0, now - market.receivedAt).toLocaleString()} ms` : "MEASURING", new Date(market.receivedAt).toLocaleString("ru-RU")],
-    ["WEBSOCKET", streamStatus.toUpperCase(), "New signals pause when stale or disconnected"],
-    ["LAST CLOSED CANDLE", closed.at(-1) ? new Date(closed.at(-1)!.t).toLocaleString("ru-RU") : "UNAVAILABLE", `${closed.length} validated closed rows`],
-    ["CANDLE CONTINUITY", `${normalized?.gaps ?? 0} gaps`, `${normalized?.duplicates ?? 0} duplicates · ${normalized?.invalid ?? 0} invalid · ${normalized?.openCandles ?? 0} open`],
-    ["HISTORY CACHE", activeCacheHealth ? `${activeCacheHealth.history.candles.toLocaleString()} candles` : "CHECKING", activeCacheHealth ? `${activeCacheHealth.history.storage} · updated ${activeCacheHealth.history.updatedAt ? new Date(activeCacheHealth.history.updatedAt).toLocaleString("ru-RU") : "never"}` : "Initial 900 · page 1,000 · client cap 5,000"],
-    ["VALIDATION CACHE", activeCacheHealth?.validation.exact?.status ?? "NOT CACHED", activeCacheHealth ? `${activeCacheHealth.validation.storage} · ${activeCacheHealth.validation.entries} matrix entries · TTL ${(activeCacheHealth.validation.ttlMs / 3_600_000).toFixed(0)}h` : "Versioned by symbol, timeframe, candles, strategy and parameters"],
-  ] : [];
+  const derived = deriveDataHealthRows(market, streamStatus, now, activeCacheHealth);
   return (
     <section className="feature-view">
       <div className="view-heading"><div><small>DATA HEALTH</small><h2>Bybit source freshness</h2><p>Critical candle or ticker failures pause new scenarios; optional sources degrade gracefully.</p></div><span className={`verdict verdict-${market?.status === "live" ? "pass" : "reject"}`}>{market?.status?.toUpperCase() ?? "LOADING"}</span></div>
-      <div className="health-grid">{entries.length ? entries.map(([name, item]) => <div className="health-card" key={name}><small>{name.replace(/([A-Z])/g, " $1").toUpperCase()}</small><b className={item.status === "live" ? "green" : "red"}>{item.status.toUpperCase()}</b><span>{item.updatedAt ? new Date(item.updatedAt).toLocaleTimeString("ru-RU") : "never"}</span><p>{item.message ?? "Validated"}</p></div>) : <EmptyState text="No validated source health report is available." />}</div>
-      {derived.length ? <div className="health-grid">{derived.map(([name, value, detail]) => <div className="health-card" key={name}><small>{name}</small><b>{value}</b><p>{detail}</p></div>)}</div> : null}
+      <div className="health-grid">{entries.length ? entries.map(([name, item]) => {
+        const sourceTimestamp = market ? getMarketSourceTimestamp(market, name) : null;
+        const freshness = sourceTimestamp ? formatAge(now - sourceTimestamp) : item.updatedAt ? formatAge(now - item.updatedAt) : "unknown";
+        return <div className="health-card" key={name}><small>{name.replace(/([A-Z])/g, " $1").toUpperCase()}</small><b className={item.status === "live" ? "green" : "red"}>{item.status.toUpperCase()}</b><span>{item.updatedAt ? new Date(item.updatedAt).toLocaleTimeString("ru-RU") : "never"} · age {freshness}</span><p>{item.message ?? "Validated"}</p></div>;
+      }) : <EmptyState text="No validated source health report is available." />}</div>
+      {derived.length ? <div className="health-grid">{derived.map((row) => <div className="health-card" key={row.name}><small>{row.name}</small><b>{row.value}</b><p>{row.detail}</p></div>)}</div> : null}
       {market?.degraded.length ? <p className="method-note">Degraded sources: {market.degraded.join(", ")}</p> : null}
     </section>
   );

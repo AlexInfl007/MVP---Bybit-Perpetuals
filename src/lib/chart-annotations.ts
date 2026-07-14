@@ -39,6 +39,8 @@ export function buildChartAnnotationMarkers({
   market,
   showVolumeMarkers = true,
   showOpenInterestMarkers = true,
+  showFundingMarkers = true,
+  showLiquidationMarkers = true,
 }: {
   candles: Candle[];
   candidate: Candidate | null;
@@ -48,6 +50,8 @@ export function buildChartAnnotationMarkers({
   market?: Market | null;
   showVolumeMarkers?: boolean;
   showOpenInterestMarkers?: boolean;
+  showFundingMarkers?: boolean;
+  showLiquidationMarkers?: boolean;
 }): ChartAnnotationMarker[] {
   if (!candles.length) return [];
   const markers: ChartAnnotationMarker[] = [];
@@ -130,6 +134,14 @@ export function buildChartAnnotationMarkers({
     for (const marker of buildOpenInterestMarkers(candles, market)) markers.push(marker);
   }
 
+  if (showFundingMarkers && market) {
+    for (const marker of buildFundingMarkers(candles, market)) markers.push(marker);
+  }
+
+  if (showLiquidationMarkers && market) {
+    for (const marker of buildLiquidationMarkers(candles, market)) markers.push(marker);
+  }
+
   return dedupeMarkers(markers);
 }
 
@@ -201,6 +213,54 @@ function buildOpenInterestMarkers(candles: Candle[], market: Market) {
     });
   }
   return markers.slice(-6);
+}
+
+function buildFundingMarkers(candles: Candle[], market: Market) {
+  const ordered = market.funding
+    .map((item) => ({ timestamp: Number(item.fundingRateTimestamp), rate: Number(item.fundingRate) }))
+    .filter((item) => Number.isFinite(item.timestamp) && Number.isFinite(item.rate))
+    .sort((a, b) => a.timestamp - b.timestamp);
+  if (!ordered.length) return [];
+  const markers: ChartAnnotationMarker[] = [];
+  for (let index = 0; index < ordered.length; index += 1) {
+    const current = ordered[index];
+    const previous = ordered[index - 1];
+    const extreme = Math.abs(current.rate) >= 0.0003;
+    const changed = previous ? Math.sign(previous.rate) !== Math.sign(current.rate) || Math.abs(current.rate - previous.rate) >= 0.0001 : true;
+    if (!extreme && !changed) continue;
+    markers.push({
+      time: alignMarkerTime(candles, current.timestamp),
+      position: current.rate >= 0 ? "aboveBar" : "belowBar",
+      color: current.rate >= 0 ? "#ffb454" : "#7bdff2",
+      shape: extreme ? "square" : "circle",
+      text: current.rate >= 0 ? "F+" : "F-",
+    });
+  }
+  return markers.slice(-6);
+}
+
+function buildLiquidationMarkers(candles: Candle[], market: Market) {
+  const ordered = market.liquidations
+    .map((item) => ({ timestamp: Number(item.time), price: Number(item.price), size: Number(item.size), side: item.side }))
+    .filter((item) => Number.isFinite(item.timestamp) && Number.isFinite(item.price) && Number.isFinite(item.size))
+    .sort((a, b) => a.timestamp - b.timestamp);
+  if (!ordered.length) return [];
+  const sizes = ordered.map((item) => item.size).filter((size) => size > 0);
+  const average = sizes.reduce((sum, size) => sum + size, 0) / Math.max(1, sizes.length);
+  const threshold = average > 0 ? average : 0;
+  const markers: ChartAnnotationMarker[] = [];
+  for (const event of ordered) {
+    if (event.size < threshold) continue;
+    const sellSide = event.side.toLowerCase().includes("sell");
+    markers.push({
+      time: alignMarkerTime(candles, event.timestamp),
+      position: sellSide ? "belowBar" : "aboveBar",
+      color: sellSide ? "#17d89b" : "#f05a78",
+      shape: "circle",
+      text: sellSide ? "LQ-S" : "LQ-L",
+    });
+  }
+  return markers.slice(-8);
 }
 
 function buildHistoricalSetupMarkers(candles: Candle[]) {

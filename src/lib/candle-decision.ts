@@ -30,6 +30,7 @@ export type CandleDecisionSnapshot = {
     openInterest: TimestampedEvidence;
     funding: TimestampedEvidence;
     orderFlow: TimestampedEvidence;
+    liquidations: TimestampedEvidence;
   };
   interpretation: string[];
 };
@@ -63,6 +64,7 @@ export function buildCandleDecisionSnapshot(
     `ATR ${currentAtr.toFixed(4)} (${(currentAtr / candle.c * 100).toFixed(2)}% of close); regime ${regime}`,
     latestStructure ? `${latestStructure.type.replaceAll("_", " ")}: ${latestStructure.explanation}` : "No confirmed recent structural event using data available by this close",
     nearestLiquidity[0] ? `Nearest ${nearestLiquidity[0].hypothesis}: ${nearestLiquidity[0].label} at ${nearestLiquidity[0].price}` : "No relevant liquidity hypothesis in the bounded historical window",
+    external.liquidations.status === "available" ? `Liquidation context: ${external.liquidations.explanation}` : "No aligned liquidation event in the bounded historical snapshot",
     strategy ? `${strategy.setup} ${strategy.accepted ? "passed" : "failed"} its closed-candle gates` : "No valid setup; the search is not extended backward to force a formation",
   ];
   return {
@@ -94,6 +96,7 @@ function buildExternalEvidence(candle: Candle, timeframe: string, market?: Marke
     openInterest: unavailable("Bybit open-interest history", "No timestamped market snapshot was supplied"),
     funding: unavailable("Bybit funding history", "No timestamped market snapshot was supplied"),
     orderFlow: unavailable("Bybit public trades", "No timestamped market snapshot was supplied"),
+    liquidations: unavailable("Bybit public liquidations", "No timestamped market snapshot was supplied"),
   };
   const step = INTERVAL_MS[timeframe as keyof typeof INTERVAL_MS];
   const closeTime = candle.t + step;
@@ -116,5 +119,19 @@ function buildExternalEvidence(candle: Candle, timeframe: string, market?: Marke
   const orderFlowEvidence = trades.length
     ? { status: "available" as const, value: `${((buys - sells) / (buys + sells || 1) * 100).toFixed(1)}%`, timestamp: Math.max(...trades.map((trade) => trade.timestamp)), source: "Bybit recent public trades", explanation: `${trades.length} executions aligned to the selected candle; historical coverage is bounded` }
     : unavailable("Bybit recent public trades", "Bybit recent-trade snapshot does not cover this historical candle");
-  return { openInterest: oiEvidence, funding: fundingEvidence, orderFlow: orderFlowEvidence };
+  const liquidations = market.liquidations
+    .map((item) => ({ side: item.side, size: Number(item.size), timestamp: Number(item.time) }))
+    .filter((item) => Number.isFinite(item.size) && item.timestamp >= candle.t && item.timestamp <= closeTime);
+  const liquidationBuys = liquidations.filter((item) => item.side === "Buy").reduce((sum, item) => sum + item.size, 0);
+  const liquidationSells = liquidations.filter((item) => item.side === "Sell").reduce((sum, item) => sum + item.size, 0);
+  const liquidationEvidence = liquidations.length
+    ? {
+        status: "available" as const,
+        value: `${liquidations.length} evt · net ${((liquidationBuys - liquidationSells)).toFixed(2)}`,
+        timestamp: Math.max(...liquidations.map((item) => item.timestamp)),
+        source: "Bybit public liquidations",
+        explanation: `${liquidations.length} liquidation events aligned to the selected candle; + means more buy-side liquidations, - means more sell-side liquidations`,
+      }
+    : unavailable("Bybit public liquidations", "No liquidation event in the bounded snapshot aligns to this candle");
+  return { openInterest: oiEvidence, funding: fundingEvidence, orderFlow: orderFlowEvidence, liquidations: liquidationEvidence };
 }

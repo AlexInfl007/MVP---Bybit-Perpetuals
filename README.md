@@ -77,7 +77,7 @@ Pipeline проверяет formation, volume, regime, ATR и risk/reward. Ре�
 
 ## Data health и lifecycle
 
-Статусы данных: `loading`, `live`, `stale`, `degraded`, `error`. Diagnostics показывает каждый gate и причину отказа. Confirmed signal сохраняет source candle, entry/stop/target, причины, score и версии стратегии/параметров.
+Статусы данных: `loading`, `live`, `stale`, `degraded`, `error`. Diagnostics показывает каждый gate и причину отказа. Data Health дополнительно показывает per-source freshness для order book / OI / funding / public trades, continuity закрытых свечей, snapshot delay, fallback/degraded sources и состояние history/validation cache. Новая live-публикация дополнительно блокируется, если critical market health не пройден или WebSocket находится в `stale`/`error`. Маршруты market и scanner используют выделенные helper-слои для snapshot/degradation/filtering logic, покрытые тестами на optional degradation, critical-source failure, MTF conflict и diagnostics aggregation. Candle explanation теперь также показывает timestamp-aligned public liquidation evidence, когда bounded snapshot действительно покрывает выбранную свечу. Confirmed signal сохраняет source candle, entry/stop/target, причины, score и версии стратегии/параметров.
 
 Текущий persistence adapter использует `localStorage` и переживает reload. На каждом свежем REST snapshot lifecycle детерминированно обновляется в `ACTIVE`, `CLOSED`, `INVALIDATED` или `EXPIRED`. Адаптер вынесен за `SignalRepository`, поэтому production DB можно добавить без изменения аналитики. Серверная multi-user история и reconciliation после выключенного клиента остаются следующей обязательной итерацией.
 
@@ -100,7 +100,7 @@ Docker: `docker compose up --build`.
 - Timeframe plans are explicit in `TIMEFRAME_PLANS`: 15m uses 4h/1h context and 5m confirmation; 5m uses 1h/15m context and 1m confirmation.
 - Liquidity outputs are hypotheses. Every level includes provenance, timestamp, age, touches, sweeps, distance, relevance, lifecycle status and explanatory reasons.
 - Lightweight Charts provides wheel zoom, drag pan, price-scale drag, mobile pinch, crosshair, OHLCV, live price, countdown, fullscreen and lazy left-edge loading. Viewport and layer preferences are not reset by price updates.
-- Chart annotations now include timestamp-aligned structure events, sweep markers, signal entry/outcome markers, volume-spike markers and open-interest change markers, all bounded to the client history window.
+- Chart annotations now include timestamp-aligned structure events, sweep/retest/pullback markers, signal entry/outcome markers, volume-spike markers, open-interest change markers, funding-state markers and public liquidation-event markers, all bounded to the client history window.
 
 Vercel: импортируйте репозиторий как Next.js project; build command `npm run build`. Railway/Docker: используйте Dockerfile и probes `/api/health`, `/api/ready`. Исходящий HTTPS/WSS к `api.bybit.com` и `stream.bybit.com` должен быть разрешён.
 
@@ -115,8 +115,8 @@ Vercel: импортируйте репозиторий как Next.js project; 
 
 - Нет автоторговли и приватных API.
 - Scanner анализирует 8 активных рынков на 5m/15m/1h; автоматическая полная валидация каждой комбинации выполняется и кэшируется отдельно, чтобы не перегружать Bybit и интерфейс.
-- Funding cost не включён в PnL.
+- Backtest учитывает timestamped funding по публичной истории Bybit и mark-price на settlement; неполное покрытие funding/mark-price блокирует live validation.
 - Нет серверной БД и reconciliation фактических outcomes.
 - In-memory rate limit не глобален в serverless.
-- График использует Lightweight Charts с lazy history, ограниченным клиентским буфером и инспектором; исторические OI/funding/liquidations пока не привязаны к каждой прошлой свече.
+- График использует Lightweight Charts с lazy history, ограниченным клиентским буфером и инспектором; OI/funding/liquidation overlays строятся только из доступного bounded snapshot и пока не образуют полный архив производных данных для каждой прошлой свечи.
 - Историческая устойчивость стратегии не заявляется без достаточного untouched OOS результата.

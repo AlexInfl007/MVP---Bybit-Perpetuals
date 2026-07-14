@@ -461,13 +461,20 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
       ? { ...upperTargets[0], type: "invalidation", reason: `Bearish scenario weakens if price accepts back above ${upperTargets[0].price}. ${upperTargets[0].reason}` }
       : null;
 
-  const targets: PriceTarget[] = [
+  const targetKeys = new Set<string>();
+  const rawTargets: PriceTarget[] = [
     ...(scenarioInvalidation ? [scenarioInvalidation] : []),
     ...upperTargets,
     ...lowerTargets,
     { price: last.c + currentAtr * 2, distancePercent: currentAtr * 2 / last.c * 100, type: "volatility", timeframe: market.interval, reason: "Two-ATR upside reference; not a probability forecast", timestamp: last.t },
     { price: last.c - currentAtr * 2, distancePercent: currentAtr * 2 / last.c * 100, type: "volatility", timeframe: market.interval, reason: "Two-ATR downside reference; not a probability forecast", timestamp: last.t },
   ];
+  const targets = rawTargets.filter((target) => {
+    const key = `${target.type}:${target.timestamp}:${target.price}`;
+    if (targetKeys.has(key)) return false;
+    targetKeys.add(key);
+    return true;
+  });
 
   const component = (name: ExplanationScoreComponent["component"], score: number, weight: number, reason: string): ExplanationScoreComponent => ({
     component: name,

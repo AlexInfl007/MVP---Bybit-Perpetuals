@@ -19,6 +19,7 @@ import type { MultiTimeframeAnalysis } from "@/lib/multi-timeframe";
 import {
   analyze,
   compact,
+  evaluateCriticalMarketHealth,
   formatPrice,
   materializeExecutionPlan,
   normalizeCandles,
@@ -201,6 +202,7 @@ export default function Terminal() {
     >({}),
     [profitability, setProfitability] = useState<Record<string, ValidationPayload>>({});
   const requestRef = useRef<AbortController | null>(null);
+  const streamStatusRef = useRef<StreamStatus>("connecting");
   useEffect(() => {
     signalRepository.save(signals.slice(0, 200));
   }, [signals]);
@@ -251,6 +253,7 @@ export default function Terminal() {
       setLatency(Math.round(performance.now() - started));
       const nextCandles = parseCandles(nextMarket);
       const nextAnalysis = analyze(nextCandles, nextMarket);
+      const nextCriticalHealth = evaluateCriticalMarketHealth(nextMarket, nextCandles.at(-1) ?? null);
       const candidate = nextAnalysis?.candidate;
       const livePlan = candidate
         ? materializeExecutionPlan(candidate, Number(nextMarket.ticker.lastPrice))
@@ -275,8 +278,9 @@ export default function Terminal() {
         validationEvidence &&
         setupDecision?.liveAllowed === true &&
         timeframeAllowed === true &&
-        nextMarket.status !== "stale" &&
-        nextMarket.status !== "error"
+        nextCriticalHealth.passed &&
+        streamStatusRef.current !== "stale" &&
+        streamStatusRef.current !== "error"
       ) {
         const id = `${symbol}-${interval}-${nextAnalysis.last.t}-${nextAnalysis.signal}`;
         const currentMtfLevels = mtfAnalysis?.symbol === symbol ? mtfLevels : [];
@@ -475,10 +479,14 @@ export default function Terminal() {
       };
     });
   const stream = useBybitStream(symbol, interval, handleStreamEvent);
+  useEffect(() => {
+    streamStatusRef.current = stream.status;
+  }, [stream.status]);
   const activeMarket =
     market?.symbol === symbol && market.interval === interval ? market : null;
   const candles = parseCandles(activeMarket),
     analysis = analyze(candles, activeMarket);
+  const criticalHealth = evaluateCriticalMarketHealth(activeMarket, candles.at(-1) ?? null);
   const liveCandle = activeMarket
     ? normalizeCandles(activeMarket.klines, activeMarket.interval, activeMarket.receivedAt, false).candles.at(-1) ?? null
     : null;
@@ -506,10 +514,23 @@ export default function Terminal() {
       mtfAnalysis?.symbol === symbol &&
       mtfAnalysis.setupTimeframe === interval &&
       mtfAnalysis.allowed &&
-      activeMarket &&
-      activeMarket.status !== "stale" &&
-      activeMarket.status !== "error",
+      criticalHealth.passed &&
+      stream.status !== "stale" &&
+      stream.status !== "error",
   );
+  const signalBlockReason = !analysis?.candidate
+    ? ""
+    : analysis.candidate.rejectionReasons.length
+      ? analysis.candidate.rejectionReasons.join(" В· ")
+      : !criticalHealth.passed
+        ? `Critical market data gate: ${criticalHealth.reason}.`
+        : stream.status === "stale" || stream.status === "error"
+          ? `WebSocket ${stream.status}; new signals stay paused until the stream recovers.`
+          : activeMtf && !activeMtf.allowed
+            ? `MTF: ${activeMtf.verdict}. ${activeMtf.reasons.slice(0, 2).join(" В· ")}`
+            : activeSetupDecision
+              ? `${analysis.candidate.setup} ${activeSetupDecision.status}: ${activeSetupDecision.gates.filter((gate) => !gate.passed).map((gate) => gate.reason).slice(0, 3).join(" В· ")}`
+              : "Strategy validation is pending; live publication is disabled.";
   const displayPlan = analysis?.candidate && price
     ? materializeExecutionPlan(analysis.candidate, price)
     : null;
@@ -637,7 +658,7 @@ export default function Terminal() {
                   <p>Rule-based confluence model</p>
                 </div>
               </div>
-              <div className="signal">
+              <div className="signal" title={analysis?.candidate && !signalQualified ? signalBlockReason : undefined}>
                 <small>ACTIVE SCENARIO</small>
                 <b>
                   {analysis?.candidate && !signalQualified

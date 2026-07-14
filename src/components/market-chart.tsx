@@ -292,6 +292,8 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       market,
       showVolumeMarkers: layers.volume,
       showOpenInterestMarkers: layers.openInterest,
+      showFundingMarkers: layers.funding,
+      showLiquidationMarkers: layers.liquidity,
     }).map((marker) => ({ ...marker, time: Math.floor(marker.time / 1_000) as UTCTimestamp }));
     markersRef.current?.setMarkers(markers);
   }, [analysis, candles, interval, layers, levels, market, signals, structureEvents, symbol]);
@@ -384,7 +386,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
           <p>O {formatPrice(inspected.candle.o)} · H {formatPrice(inspected.candle.h)} · L {formatPrice(inspected.candle.l)} · C {formatPrice(inspected.candle.c)} · V {compact(inspected.candle.v)}</p>
           <p>Relative volume {inspected.relativeVolume.toFixed(2)}x · ATR {formatPrice(inspected.atr)} ({inspected.atrPercent.toFixed(2)}%)</p>
           <div className="inspector-evidence">
-            {[inspected.external.openInterest, inspected.external.funding, inspected.external.orderFlow].map((evidence) => (
+            {[inspected.external.openInterest, inspected.external.funding, inspected.external.orderFlow, inspected.external.liquidations].map((evidence) => (
               <span key={evidence.source} className={evidence.status === "available" ? "gate-pass" : "gate-fail"} title={evidence.explanation}>
                 {evidence.source}: {evidence.value ?? "UNAVAILABLE"}
               </span>

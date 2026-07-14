@@ -110,6 +110,11 @@ export type Analysis = {
   closedThrough: number;
 };
 
+export type CriticalMarketHealthGate = {
+  passed: boolean;
+  reason: string;
+};
+
 export type NormalizationResult = {
   candles: Candle[];
   duplicates: number;
@@ -267,6 +272,22 @@ export function materializeExecutionPlan(candidate: Candidate, executableEntry: 
   return { direction: candidate.direction, entry: executableEntry, stop, target, riskReward: STRATEGY.targetR };
 }
 
+export function evaluateCriticalMarketHealth(market: Market | null, lastClosedCandle: Candle | null): CriticalMarketHealthGate {
+  if (!market) return { passed: false, reason: "Market snapshot unavailable" };
+  if (market.status === "loading") return { passed: false, reason: "Market snapshot is still loading" };
+  if (market.status === "stale") return { passed: false, reason: "Market snapshot is stale" };
+  if (market.status === "error") return { passed: false, reason: "Market snapshot is in error state" };
+  const klinesStatus = market.health.klines?.status;
+  if (klinesStatus && klinesStatus !== "live") return { passed: false, reason: `Klines health is ${klinesStatus}` };
+  const tickerStatus = market.health.ticker?.status;
+  if (tickerStatus && tickerStatus !== "live") return { passed: false, reason: `Ticker health is ${tickerStatus}` };
+  if (!lastClosedCandle) return { passed: false, reason: "No validated closed candle is available" };
+  const interval = isSupportedInterval(market.interval) ? market.interval : "15";
+  const step = INTERVAL_MS[interval];
+  if (Date.now() - (lastClosedCandle.t + step) > step * 2) return { passed: false, reason: "Last closed candle is stale" };
+  return { passed: true, reason: market.degraded.length ? `Optional degraded: ${market.degraded.join(", ")}` : "Critical market data is fresh" };
+}
+
 export function analyze(candles: Candle[], market: Market | null): Analysis | null {
   if (candles.length < STRATEGY.slowEma + 6 || !market) return null;
   const last = candles[candles.length - 1];
@@ -293,16 +314,17 @@ export function analyze(candles: Candle[], market: Market | null): Analysis | nu
   const momentum = (last.c / recent[0].o - 1) * 100;
   const volatility = atr(candles);
   const detected = detectCandidate(candles);
-  const criticalDataPassed = continuityPassed && freshnessPassed && market.status !== "stale" && market.status !== "error";
+  const healthGate = evaluateCriticalMarketHealth(market, last);
+  const criticalDataPassed = continuityPassed && freshnessPassed && healthGate.passed;
   const candidate = detected ? {
     ...detected,
     accepted: detected.accepted && criticalDataPassed,
     rejectionReasons: criticalDataPassed
       ? detected.rejectionReasons
-      : [...detected.rejectionReasons, !continuityPassed ? `data: ${gaps} candle gaps` : "data: stale closed candle"],
+      : [...detected.rejectionReasons, !continuityPassed ? `data: ${gaps} candle gaps` : `data: ${healthGate.reason.toLowerCase()}`],
   } : null;
   const diagnostics: PipelineStage[] = [
-    { stage: "data", passed: criticalDataPassed, reason: !continuityPassed ? `${gaps} timestamp gaps` : !freshnessPassed ? "Last closed candle is stale" : market.degraded.length ? `Optional degraded: ${market.degraded.join(", ")}` : market.status },
+    { stage: "data", passed: criticalDataPassed, reason: !continuityPassed ? `${gaps} timestamp gaps` : !freshnessPassed ? "Last closed candle is stale" : healthGate.reason },
     { stage: "closed-candle", passed: true, reason: `Last closed candle ${new Date(last.t).toISOString()}` },
     ...(candidate?.stages ?? [{ stage: "formation", passed: false, reason: "No supported setup on the latest closed candle" }]),
   ];

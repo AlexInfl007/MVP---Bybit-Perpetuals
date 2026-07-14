@@ -1,5 +1,16 @@
 # Technical audit and implementation report
 
+## Phase 1 runtime audit — 2026-07-14
+
+- The full quality gate passed before runtime inspection: lint, TypeScript, 38 deterministic tests and the production build. After the runtime fix, the suite contains 39 deterministic tests.
+- Real local runtime requests returned `200` for the home page, health/readiness, current market snapshot, paginated history and the multi-market scanner. The market snapshot used live Bybit REST data with no degraded source in the checked request.
+- Runtime logs exposed a UI defect that static checks missed: identical higher-timeframe target references produced duplicate React keys continuously, so target rows could be duplicated or omitted by reconciliation.
+- Market-explanation targets are now deduplicated at the data boundary by type, timestamp and price. A deterministic regression test covers duplicate level inputs.
+- The scanner correctly returned `NO VALID SETUP` semantics as `candidate: null` for the checked latest closed candle and kept live publication disabled for `OOS_FAILED` or `NOT_VALIDATED` strategy evidence.
+- A real 500-candle BTCUSDT 15m funded backtest completed through the local API in 1.7 seconds with 16 funding observations and complete mark-price coverage. The untouched test remained negative (6 trades, `-0.882R` expectancy, `0.195` profit factor), so the result was honestly classified `INSUFFICIENT_SAMPLE` / `VALIDATING` with `liveAllowed=false`.
+- Direct WebSocket verification is blocked by this host's network policy: `stream.bybit.com` resolves and answers ping, but TCP/443 is denied. The client stale/error gate remains covered by deterministic tests, but a fresh end-to-end WSS sign-off is not claimed.
+- Full visual automation remains environment-limited: the in-app browser runtime failed to initialize and the fallback `agent-browser` executable is not installed. Rendered HTML, live API contracts and Next runtime logs were inspected instead; this is not represented as a full visual sign-off.
+
 ## Funding-correctness iteration — 2026-07-14
 
 - Validation and live/scanner publication now operate on the active setup's own eligibility. All eight setup IDs have independent validation/OOS/degradation/walk-forward/stability/cost/sensitivity/cross-market gates, preventing cross-subsidy from the aggregate strategy or a different setup.
