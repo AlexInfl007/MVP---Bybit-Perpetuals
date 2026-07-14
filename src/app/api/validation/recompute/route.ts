@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { rawToCandles, runAdvancedBacktest } from "@/lib/backtest-engine";
+import { rawToCandles } from "@/lib/backtest-engine";
 import { safeMessage } from "@/lib/bybit-client";
 import { fetchHistoricalCandles } from "@/lib/historical-data";
 import { DATA_WINDOWS, SUPPORTED_SYMBOLS, isSupportedInterval, isSupportedSymbol, type SupportedInterval } from "@/lib/strategy-config";
 import { evaluateProfitability } from "@/lib/strategy-validation";
 import { listCachedValidations, setCachedValidation, validationCacheKey } from "@/lib/validation-cache";
+import { runFundedBacktest } from "@/lib/funded-backtest";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -26,7 +27,7 @@ export async function GET(request: NextRequest) {
     const candles = rawToCandles(history.candles.map((item) => [
       String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
     ]), requestedInterval);
-    const result = runAdvancedBacktest(requestedSymbol, requestedInterval, candles);
+    const { result } = await runFundedBacktest(requestedSymbol, requestedInterval, candles);
     const calculatedAt = Date.now();
     const peers = listCachedValidations(calculatedAt).map((item) => item.result);
     const decision = evaluateProfitability(result, calculatedAt, peers);

@@ -24,6 +24,8 @@ export type SignalRecord = {
   createdAt: number;
   candleTime: number;
   status: SignalStatus;
+  resolvedAt?: number;
+  resolvedPrice?: number;
   reasons: string[];
   strategyVersion: string;
   parameterVersion: string;
@@ -52,7 +54,7 @@ type HistoricalSignalEvidence = {
   untouchedTest: MetricEvidence;
   walkForward: Array<{ from: number; to: number; trades: number; expectancyR: number; profitFactor: number }>;
   averageRiskReward: number;
-  assumptions: { feeBpsPerSide: number; slippageBpsPerSide: number; spreadBpsPerSide: number; fundingIncluded: boolean };
+  assumptions: { feeBpsPerSide: number; slippageBpsPerSide: number; spreadBpsPerSide: number; fundingIncluded: boolean; fundingDataComplete: boolean; fundingRates: number; fundingRatePages: number; fundingMarkPricePages: number; fundingPriceModel: string; terminalPositionPolicy: string };
   bySetup: Record<string, MetricEvidence>;
   byRegime: Record<string, MetricEvidence>;
   byDirection: Record<string, MetricEvidence>;
@@ -61,7 +63,7 @@ type HistoricalSignalEvidence = {
 type ScannerPayload = {
   generatedAt: number;
   diagnostics: Record<string, number>;
-  rows: Array<{ symbol: string; interval: string; price?: number; regime?: string; lower?: number; upper?: number; candidate: { setup: SetupId; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[] } | null; validationStatus?: string; validationFailedGates?: string[]; mtfStatus?: string; liveAllowed: boolean; closedThrough?: number; error?: string | null }>;
+  rows: Array<{ symbol: string; interval: string; price?: number; regime?: string; lower?: number; upper?: number; candidate: { setup: SetupId; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[] } | null; validationStatus?: string; validationFailedGates?: string[]; mtfStatus?: string; mtfReasons?: string[]; liveAllowed: boolean; closedThrough?: number; error?: string | null }>;
 };
 
 export function ScannerView({ onOpen }: { onOpen: () => void }) {
@@ -86,7 +88,7 @@ export function ScannerView({ onOpen }: { onOpen: () => void }) {
       {payload && <div className="stat-grid stat-grid-extended">{Object.entries(payload.diagnostics).map(([name, value]) => <div className="stat-card" key={name}><small>{name.replace(/([A-Z])/g, " $1").toUpperCase()}</small><b>{value}</b></div>)}</div>}
       <div className="data-table">
         <div className="table-row table-head"><span>MARKET / TF</span><span>PRICE</span><span>REGIME*</span><span>LOWER LIQ*</span><span>UPPER LIQ*</span><span>SCENARIO / VALIDATION*</span><span>STATUS*</span></div>
-        {payload?.rows.length ? payload.rows.map((row) => <div className="table-row" key={`${row.symbol}:${row.interval}`} title={[...(row.candidate?.rejectionReasons ?? []), ...(row.validationFailedGates ?? []), row.error].filter(Boolean).join(" · ") || "No supported formation on the latest closed candle"}>
+        {payload?.rows.length ? payload.rows.map((row) => <div className="table-row" key={`${row.symbol}:${row.interval}`} title={[...(row.candidate?.rejectionReasons ?? []), ...(row.validationFailedGates ?? []), ...(row.mtfReasons ?? []), row.error].filter(Boolean).join(" · ") || "No supported formation on the latest closed candle"}>
           <strong>{row.symbol} · {row.interval}m</strong><b>{row.price ? formatPrice(row.price) : "—"}</b><span>{row.regime ?? "DATA UNAVAILABLE"}</span><span>{row.lower ? formatPrice(row.lower) : "—"}</span><span>{row.upper ? formatPrice(row.upper) : "—"}</span><em>{row.candidate?.setup ?? "NO CANDIDATE"} · MTF {row.mtfStatus ?? "n/a"} · {row.validationStatus ?? "NOT VALIDATED"}{row.candidate ? ` · ${row.candidate.riskReward.toFixed(1)}R` : ""}</em><strong className={row.liveAllowed ? "green" : "purple"}>{row.error ? "DATA ERROR" : row.liveAllowed ? "ELIGIBLE" : "FILTERED"}</strong>
         </div>) : <EmptyState text={error || "Scanning validated Bybit closed candles…"} />}
       </div>
@@ -100,7 +102,7 @@ export function SignalsView({ records }: { records: SignalRecord[] }) {
     <section className="feature-view">
       <div className="view-heading"><div><small>SIGNAL JOURNAL</small><h2>Confirmed scenario history</h2><p>Persisted in the browser for this MVP; each record includes immutable strategy metadata and source candle.</p></div><span className="count-badge">{records.length} RECORDS</span></div>
       <div className="signal-cards">{records.length ? records.map((record) => <article className="signal-card" key={record.id}>
-        <header><div><small>{record.direction} · {record.signal}</small><b>{record.symbol} · {record.interval}m</b><span>{record.marketRegime} · confirmed {new Date(record.candleTime).toLocaleString("ru-RU")}</span></div><strong className={record.status === "CONFIRMED" || record.status === "ACTIVE" || record.status === "TARGET_REACHED" ? "green" : "purple"}>{record.status}</strong></header>
+        <header><div><small>{record.direction} · {record.signal}</small><b>{record.symbol} · {record.interval}m</b><span>{record.marketRegime} · confirmed {new Date(record.candleTime).toLocaleString("ru-RU")}{record.resolvedAt ? ` · resolved ${new Date(record.resolvedAt).toLocaleString("ru-RU")}` : ""}</span></div><strong className={record.status === "CONFIRMED" || record.status === "ACTIVE" || record.status === "TARGET_REACHED" ? "green" : "purple"}>{record.status}</strong></header>
         <div className="signal-plan"><Metric label="ENTRY" value={formatPrice(record.price)} /><Metric label="STOP" value={formatPrice(record.stop)} /><Metric label="TARGET" value={formatPrice(record.target)} /><Metric label="RISK / REWARD" value={`${record.riskReward.toFixed(2)}R`} /><Metric label="EXPIRES" value={new Date(record.expiryTime).toLocaleString("ru-RU")} /><Metric label="DATA QUALITY" value={`${record.dataQuality}/100`} /></div>
         <div className="signal-evidence"><div><small>CONFIRMATION / INVALIDATION</small><p>{record.confirmingFactors.join(" · ")}</p><p className="red">{record.counterFactors.join(" · ") || "No material counter-factor at confirmation"}</p><p>{record.invalidationCondition}</p></div><div><small>LIQUIDITY REFERENCES</small><p>Nearest: {formatLiquidity(record.nearestLiquidity)}</p><p>Target: {formatLiquidity(record.targetLiquidity)}</p></div></div>
         <div className="signal-plan historical"><Metric label="OOS SAMPLE" value={String(record.historicalEvidence.untouchedTest.trades)} /><Metric label="OOS EXPECTANCY" value={`${record.historicalEvidence.untouchedTest.expectancyR.toFixed(3)}R`} /><Metric label="PROFIT FACTOR" value={record.historicalEvidence.untouchedTest.profitFactor.toFixed(2)} /><Metric label="MAX DRAWDOWN" value={`${record.historicalEvidence.untouchedTest.maxDrawdownR.toFixed(2)}R`} /><Metric label="95% CI" value={`${record.historicalEvidence.untouchedTest.expectancyCiLow.toFixed(2)}…${record.historicalEvidence.untouchedTest.expectancyCiHigh.toFixed(2)}R`} /><Metric label="LAST BACKTEST" value={new Date(record.historicalEvidence.calculatedAt).toLocaleString("ru-RU")} /></div>

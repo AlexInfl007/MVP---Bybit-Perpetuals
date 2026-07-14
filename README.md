@@ -4,17 +4,23 @@
 
 - Live publication is closed by default and requires an automatic, versioned 15,000-candle validation result for the exact symbol/timeframe.
 - Every validation, untouched OOS, confidence-interval, profit-factor, drawdown, walk-forward, period-stability, profit-concentration, cost-stress and sensitivity gate must pass.
+- Those gates are evaluated independently for every setup ID; a profitable aggregate or another setup can never unlock an unproven setup.
+- Validation also requires complete timestamped Bybit funding-rate and mark-price coverage plus a configurable train→validation→test expectancy-degradation ceiling.
 - Long and short liquidity-reclaim and momentum-break strategies share one executable-entry plan in live and backtest code.
 - `GET /api/scanner?intervals=5,15,60` scans 8 active Bybit USDT perpetuals with bounded concurrency and reports candidate rejection counts.
 - `GET /api/validation?symbol=BTCUSDT&interval=15` returns compact cached evidence; `GET /api/backtest?...&candles=15000|30000|50000` returns the full report.
 - `GET /api/history?symbol=BTCUSDT&interval=15&purpose=backtest&limit=15000` returns configurable closed-candle history; repeated requests reuse the incremental server cache.
 - `GET /api/validation/matrix` exposes cross-market coverage and `/api/validation/recompute` performs the protected scheduled refresh configured in `vercel.json`.
-- Market explanations expose timestamped structure, liquidity, volume, OI, funding, public trade-flow, volatility and MTF evidence. Pressure/confidence values are explainable indices, not probabilities.
+- Market explanations expose timestamped structure, liquidity, volume, OI, funding, public trade-flow, volatility and MTF evidence. They also emit typed liquidity/OI/funding/order-flow states plus a scenario invalidation reference. Pressure/confidence values are explainable indices, not probabilities.
 - Historical candle clicks produce a bounded decision snapshot that cannot read future candles and labels unavailable historical derivative evidence instead of substituting current values.
 
 Local cache persistence uses the writable `.data` directory and falls back to process memory when the filesystem is read-only. A multi-instance/serverless deployment must provide shared durable database, KV or object storage; the bundled adapter is not cross-instance persistence.
 
-The verified BTCUSDT 15m run over 15,000 closed candles returned `OOS_FAILED` (96 untouched-test trades, -0.486R expectancy, 0.408 profit factor). Live signals therefore remain disabled. This result is evidence for the tested version and period, not a claim about future performance.
+Backtest funding uses the public Bybit V5 funding-history endpoint and the official hourly mark-price kline open at every settlement timestamp. Longs pay positive rates and shorts receive them; negative rates reverse that sign. Missing rate or mark-price coverage blocks validation. Positions still open at a partition boundary are force-closed at the last available close, reported as terminal time exits and never silently discarded.
+
+The verified funding-correct BTCUSDT 15m run over 15,000 closed candles returned `OOS_FAILED` (160 untouched-test trades, -0.556R expectancy, 0.395 profit factor). All eight setup IDs are independently ineligible, so live signals remain disabled. This result is evidence for the tested version and period, not a claim about future performance.
+
+The feature engine precomputes EMA, ATR and causal regime arrays once and reuses them across train/validation/test, walk-forward folds, sensitivity scenarios and setup-level reports. A deterministic 50,000-candle full-engine benchmark completed in 1.758 seconds with 1,369 trades; a cold real 50,000-candle Bybit request remained network-bound and exceeded a 180-second client timeout, so large production recomputations belong in background jobs while the browser continues to render only its bounded lazy-loaded window.
 
 Аналитический MVP для публичных данных Bybit USDT Perpetuals. Терминал показывает реальные market data, ищет два объяснимых closed-candle setup и проверяет ту же торговую логику на хронологическом backtest. Это исследовательский инструмент, а не торговая рекомендация и не гарантия результата.
 
@@ -94,6 +100,7 @@ Docker: `docker compose up --build`.
 - Timeframe plans are explicit in `TIMEFRAME_PLANS`: 15m uses 4h/1h context and 5m confirmation; 5m uses 1h/15m context and 1m confirmation.
 - Liquidity outputs are hypotheses. Every level includes provenance, timestamp, age, touches, sweeps, distance, relevance, lifecycle status and explanatory reasons.
 - Lightweight Charts provides wheel zoom, drag pan, price-scale drag, mobile pinch, crosshair, OHLCV, live price, countdown, fullscreen and lazy left-edge loading. Viewport and layer preferences are not reset by price updates.
+- Chart annotations now include timestamp-aligned structure events, sweep markers, signal entry/outcome markers, volume-spike markers and open-interest change markers, all bounded to the client history window.
 
 Vercel: импортируйте репозиторий как Next.js project; build command `npm run build`. Railway/Docker: используйте Dockerfile и probes `/api/health`, `/api/ready`. Исходящий HTTPS/WSS к `api.bybit.com` и `stream.bybit.com` должен быть разрешён.
 

@@ -14,6 +14,8 @@ export type StoredSignal = {
   direction?: "LONG" | "SHORT";
   candleTime: number;
   status: SignalStatus;
+  resolvedAt?: number;
+  resolvedPrice?: number;
 };
 
 export function reconcileSignals<T extends StoredSignal>(
@@ -34,7 +36,11 @@ export function reconcileSignals<T extends StoredSignal>(
     else if (short ? price <= record.target : price >= record.target) status = "TARGET_REACHED";
     else if (now - record.candleTime > intervalMs * maxHoldingCandles) status = "EXPIRED";
     else if (record.status === "CONFIRMED") status = "ACTIVE";
-    return status === record.status ? record : { ...record, status };
+    if (status === record.status) return record;
+    const resolved = ["TARGET_REACHED", "STOPPED", "EXPIRED"].includes(status)
+      ? { resolvedAt: now, resolvedPrice: price }
+      : {};
+    return { ...record, status, ...resolved };
   });
 }
 

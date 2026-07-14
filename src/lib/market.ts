@@ -4,6 +4,7 @@ import {
   isSupportedInterval,
   type SupportedInterval,
 } from "./strategy-config.ts";
+import { buildMarketFeatures, calculateAtr, calculateEma, type MarketFeatures } from "./feature-engine.ts";
 
 export type RawCandle = [string, string, string, string, string, string, string];
 export type DataStatus = "loading" | "live" | "stale" | "degraded" | "error";
@@ -53,15 +54,17 @@ export type MarketRegime =
   | "POSSIBLE_SQUEEZE"
   | "POSSIBLE_REVERSAL"
   | "UNCERTAIN";
-export type SetupId =
-  | "LIQUIDITY_RECLAIM_LONG"
-  | "LIQUIDITY_RECLAIM_SHORT"
-  | "MOMENTUM_BREAKOUT_LONG"
-  | "MOMENTUM_BREAKDOWN_SHORT"
-  | "BREAKOUT_RETEST_LONG"
-  | "BREAKOUT_RETEST_SHORT"
-  | "TREND_PULLBACK_LONG"
-  | "TREND_PULLBACK_SHORT";
+export const SETUP_IDS = [
+  "LIQUIDITY_RECLAIM_LONG",
+  "LIQUIDITY_RECLAIM_SHORT",
+  "MOMENTUM_BREAKOUT_LONG",
+  "MOMENTUM_BREAKDOWN_SHORT",
+  "BREAKOUT_RETEST_LONG",
+  "BREAKOUT_RETEST_SHORT",
+  "TREND_PULLBACK_LONG",
+  "TREND_PULLBACK_SHORT",
+] as const;
+export type SetupId = (typeof SETUP_IDS)[number];
 export type TradeDirection = "LONG" | "SHORT";
 export type PipelineStage = { stage: string; passed: boolean; reason: string };
 export type Candidate = {
@@ -163,60 +166,32 @@ export function parseCandles(market: Market | null, now = Date.now()): Candle[] 
 }
 
 export function ema(values: number[], period: number): number[] {
-  if (!values.length) return [];
-  const alpha = 2 / (period + 1);
-  const output = new Array<number>(values.length);
-  let current = values[0];
-  for (let index = 0; index < values.length; index += 1) {
-    current = index === 0 ? values[index] : values[index] * alpha + current * (1 - alpha);
-    output[index] = current;
-  }
-  return output;
+  return calculateEma(values, period);
 }
 
 export function atr(candles: Candle[], period: number = STRATEGY.atrPeriod): number[] {
-  const ranges = candles.map((candle, index) => index === 0
-    ? candle.h - candle.l
-    : Math.max(candle.h - candle.l, Math.abs(candle.h - candles[index - 1].c), Math.abs(candle.l - candles[index - 1].c)));
-  return ema(ranges, period);
+  return calculateAtr(candles, period);
 }
 
-export function classifyRegime(candles: Candle[], index = candles.length - 1): MarketRegime {
+export function classifyRegime(candles: Candle[], index = candles.length - 1, suppliedFeatures?: MarketFeatures): MarketRegime {
   if (index < STRATEGY.slowEma + 5) return "UNCERTAIN";
-  const sample = candles.slice(0, index + 1);
-  const closes = sample.map((item) => item.c);
-  const fast = ema(closes, STRATEGY.fastEma);
-  const slow = ema(closes, STRATEGY.slowEma);
-  const volatility = atr(sample);
-  const current = sample[index];
-  const atrPct = (volatility[index] / current.c) * 100;
-  const recentAtr = volatility.slice(Math.max(0, index - 20), index);
-  const averageAtr = recentAtr.reduce((sum, value) => sum + value, 0) / (recentAtr.length || 1);
-  const expanding = volatility[index] > averageAtr * 1.25;
-  if (atrPct > 3) return "HIGH_VOLATILITY";
-  if (atrPct < STRATEGY.minAtrPercent) return "LOW_VOLATILITY";
-  if (expanding) return "VOLATILITY_EXPANSION";
-  if (fast[index] > slow[index] && slow[index] > slow[index - 5]) return "TREND_UP";
-  if (fast[index] < slow[index] && slow[index] < slow[index - 5]) return "TREND_DOWN";
-  const band = Math.max(...closes.slice(-30)) / Math.min(...closes.slice(-30)) - 1;
-  return band < atrPct / 100 * 8 ? "RANGE" : "UNCERTAIN";
+  return (suppliedFeatures ?? buildMarketFeatures(candles)).regime[index];
 }
 
-export function detectCandidate(candles: Candle[], index = candles.length - 1): Candidate | null {
+export function detectCandidate(candles: Candle[], index = candles.length - 1, suppliedFeatures?: MarketFeatures): Candidate | null {
   if (index < Math.max(STRATEGY.slowEma + 5, STRATEGY.historyWindow)) return null;
+  const features = suppliedFeatures ?? buildMarketFeatures(candles);
   const signal = candles[index];
   const history = candles.slice(index - STRATEGY.historyWindow, index);
-  const closes = candles.slice(0, index + 1).map((item) => item.c);
-  const fast = ema(closes, STRATEGY.fastEma);
-  const slow = ema(closes, STRATEGY.slowEma);
-  const volatility = atr(candles.slice(0, index + 1));
-  const currentAtr = volatility[index];
+  const fast = features.fastEma;
+  const slow = features.slowEma;
+  const currentAtr = features.atr[index];
   const priorLow = Math.min(...history.map((item) => item.l));
   const priorHigh = Math.max(...history.map((item) => item.h));
   const averageVolume = history.reduce((sum, item) => sum + item.v, 0) / history.length;
   const volumeRatio = signal.v / (averageVolume || 1);
   const atrPercent = (currentAtr / signal.c) * 100;
-  const regime = classifyRegime(candles, index);
+  const regime = features.regime[index];
   const reclaimLong = signal.l < priorLow && signal.c > priorLow && signal.c > signal.o && volumeRatio >= STRATEGY.minVolumeRatio;
   const reclaimShort = signal.h > priorHigh && signal.c < priorHigh && signal.c < signal.o && volumeRatio >= STRATEGY.minVolumeRatio;
   const breakoutLong = signal.c > priorHigh && signal.c > signal.o && volumeRatio >= STRATEGY.breakoutVolumeRatio;

@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
-import { VALIDATION_THRESHOLDS } from "@/lib/strategy-config";
+import { STRATEGY, VALIDATION_THRESHOLDS } from "@/lib/strategy-config";
 import { evaluateProfitability } from "@/lib/strategy-validation";
 import { getValidationCacheStats, listCachedValidations } from "@/lib/validation-cache";
 
 export async function GET() {
-  const cached = listCachedValidations();
+  const cached = listCachedValidations().filter((item) =>
+    item.result.methodology.strategyVersion === STRATEGY.version &&
+    item.result.methodology.parameterVersion === STRATEGY.parameterVersion);
   const rows = cached.map((item) => {
     const peers = cached.filter((peer) => peer !== item).map((peer) => peer.result);
     const decision = evaluateProfitability(item.result, Date.now(), peers);
@@ -26,6 +28,14 @@ export async function GET() {
         expectancyCiHigh: item.result.outOfSample.expectancyCiHigh,
       },
       failedGates: decision.gates.filter((gate) => !gate.passed),
+      setupEligibility: Object.fromEntries(Object.entries(decision.setupEligibility).map(([setup, eligibility]) => [setup, {
+        status: eligibility.status,
+        liveAllowed: eligibility.liveAllowed,
+        trades: eligibility.metrics.outOfSample.trades,
+        expectancyR: eligibility.metrics.outOfSample.expectancyR,
+        profitFactor: eligibility.metrics.outOfSample.profitFactor,
+        failedGates: eligibility.gates.filter((gate) => !gate.passed).map((gate) => gate.gate),
+      }])),
     };
   });
   const symbols = new Set(rows.map((row) => row.symbol)).size;

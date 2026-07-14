@@ -1,17 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchBybit, requireCandleList, requireList, safeMessage } from "@/lib/bybit-client";
-import { classifyRegime, detectCandidate, normalizeCandles } from "@/lib/market";
+import { classifyRegime, detectCandidate, normalizeCandles, type Candle, type SetupId } from "@/lib/market";
+import { fetchHistoricalCandles, type HistoryPurpose } from "@/lib/historical-data";
+import { buildMultiTimeframeAnalysis } from "@/lib/multi-timeframe";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
-import { DATA_WINDOWS, SUPPORTED_SYMBOLS, isSupportedInterval, type SupportedInterval } from "@/lib/strategy-config";
+import { DATA_WINDOWS, SUPPORTED_SYMBOLS, TIMEFRAME_PLANS, isSupportedInterval, type SupportedInterval, type SupportedSymbol } from "@/lib/strategy-config";
 import { getCachedValidation, validationCacheKey } from "@/lib/validation-cache";
 import { listCachedValidations } from "@/lib/validation-cache";
 import { evaluateProfitability } from "@/lib/strategy-validation";
 
-type ScanTask = { symbol: string; interval: SupportedInterval };
+type ScanTask = { symbol: SupportedSymbol; interval: SupportedInterval };
 type ScanRow = {
   symbol: string; interval: SupportedInterval; price?: number; regime?: string; lower?: number; upper?: number;
-  candidate: null | { setup: string; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> };
-  validationStatus?: string; validationFailedGates?: string[]; liveAllowed: boolean; closedThrough?: number; error: string | null;
+  candidate: null | { setup: SetupId; direction: "LONG" | "SHORT"; accepted: boolean; score: number; riskReward: number; rejectionReasons: string[]; stages: Array<{ stage: string; passed: boolean; reason: string }> };
+  validationStatus?: string; validationFailedGates?: string[]; mtfStatus?: "aligned" | "mixed" | "conflict"; mtfReasons?: string[]; liveAllowed: boolean; closedThrough?: number; error: string | null;
 };
 
 export async function GET(request: NextRequest) {
@@ -22,16 +24,9 @@ export async function GET(request: NextRequest) {
   const tasks: ScanTask[] = SUPPORTED_SYMBOLS.flatMap((symbol) => intervals.map((interval) => ({ symbol, interval })));
   try {
     const rawRows = await mapConcurrent(tasks, 4, scanMarket);
-    const rows = rawRows.map((row) => {
-      if (!row.candidate) return { ...row, mtfStatus: "not-applicable" as const };
-      const contextIntervals = row.interval === "5" ? ["15", "60"] : row.interval === "15" ? ["60"] : [];
-      const contexts = rawRows.filter((item) => item.symbol === row.symbol && contextIntervals.includes(item.interval));
-      const expected = row.candidate.direction === "LONG" ? "TREND_UP" : "TREND_DOWN";
-      const opposite = row.candidate.direction === "LONG" ? "TREND_DOWN" : "TREND_UP";
-      const conflict = contexts.some((item) => item.regime === opposite);
-      const aligned = contexts.some((item) => item.regime === expected) && !conflict;
-      return { ...row, mtfStatus: conflict ? "conflict" as const : aligned ? "aligned" as const : "mixed" as const, liveAllowed: row.liveAllowed && !conflict };
-    });
+    const rows = rawRows.map((row) => row.candidate
+      ? { ...row, liveAllowed: row.liveAllowed && row.mtfStatus !== "conflict" }
+      : { ...row, mtfStatus: "mixed" as const, mtfReasons: row.mtfReasons ?? ["No supported formation on the latest closed candle"] });
     const diagnostics = rows.reduce((counts, row) => {
       counts.scanned += 1;
       if (row.error) counts.dataUnavailable += 1;
@@ -67,9 +62,10 @@ export async function GET(request: NextRequest) {
 
 async function scanMarket({ symbol, interval }: ScanTask): Promise<ScanRow> {
   try {
-    const [klineResult, tickerResult] = await Promise.all([
+    const [klineResult, tickerResult, mtf] = await Promise.all([
       fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=500`, 2),
       fetchBybit(`tickers?category=linear&symbol=${symbol}`, 2),
+      loadScannerMultiTimeframe(symbol, interval),
     ]);
     const normalized = normalizeCandles(requireCandleList(klineResult) as Parameters<typeof normalizeCandles>[0], interval, Date.now(), true);
     const ticker = requireList(tickerResult, "ticker")[0];
@@ -79,19 +75,38 @@ async function scanMarket({ symbol, interval }: ScanTask): Promise<ScanRow> {
     const range = normalized.candles.slice(-48);
     const cached = getCachedValidation(validationCacheKey(symbol, interval, DATA_WINDOWS.backtestMin));
     const cachedDecision = cached ? evaluateProfitability(cached.result, Date.now(), listCachedValidations().filter((item) => item !== cached).map((item) => item.result)) : null;
+    const setupDecision = candidate ? cachedDecision?.setupEligibility[candidate.setup] : null;
     return {
       symbol, interval, price: Number(ticker.lastPrice || last.c), regime: candidate?.regime ?? classifyRegime(normalized.candles),
       lower: Math.min(...range.map((candle) => candle.l)), upper: Math.max(...range.map((candle) => candle.h)),
       candidate: candidate ? { setup: candidate.setup, direction: candidate.direction, accepted: candidate.accepted, score: candidate.score, riskReward: candidate.riskReward, rejectionReasons: candidate.rejectionReasons, stages: candidate.stages } : null,
-      validationStatus: cachedDecision?.status ?? "NOT_VALIDATED",
-      validationFailedGates: cachedDecision?.gates.filter((gate) => !gate.passed).map((gate) => gate.gate) ?? [],
-      liveAllowed: cachedDecision?.liveAllowed === true,
+      validationStatus: setupDecision?.status ?? (candidate ? "NOT_VALIDATED" : cachedDecision?.status ?? "NOT_VALIDATED"),
+      validationFailedGates: setupDecision?.gates.filter((gate) => !gate.passed).map((gate) => gate.gate) ?? [],
+      mtfStatus: mtf.alignment,
+      mtfReasons: mtf.reasons,
+      liveAllowed: setupDecision?.liveAllowed === true,
       closedThrough: last.t,
       error: null,
     };
   } catch (error) {
     return { symbol, interval, error: safeMessage(error, "Data unavailable"), candidate: null, liveAllowed: false };
   }
+}
+
+async function loadScannerMultiTimeframe(symbol: SupportedSymbol, interval: SupportedInterval) {
+  const plan = TIMEFRAME_PLANS[interval];
+  const timeframes = [...new Set([...plan.context, plan.setup, plan.confirmation])];
+  const datasets = new Map<SupportedInterval, Candle[]>();
+  const histories = await Promise.all(timeframes.map(async (timeframe) => {
+    const purpose: HistoryPurpose = timeframe === plan.setup
+      ? "live-medium"
+      : timeframe === plan.confirmation
+        ? "live-local"
+        : "live-macro";
+    return [timeframe, await fetchHistoricalCandles({ symbol, interval: timeframe, purpose })] as const;
+  }));
+  for (const [timeframe, history] of histories) datasets.set(timeframe, history.candles);
+  return buildMultiTimeframeAnalysis(interval, datasets);
 }
 
 async function mapConcurrent<T, R>(items: T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {

@@ -2,6 +2,8 @@ import { detectCandidate, type Candle } from "./market.ts";
 import { detectLiquidityLevels, timeframeDirection, type LiquidityLevel, type TimeframeDirection } from "./liquidity-analysis.ts";
 import { TIMEFRAME_PLANS, type SupportedInterval } from "./strategy-config.ts";
 
+export type TimeframeAgreement = "aligned" | "conflict" | "neutral";
+
 export type TimeframeSummary = {
   timeframe: SupportedInterval;
   role: "context" | "setup" | "confirmation";
@@ -9,6 +11,8 @@ export type TimeframeSummary = {
   closedThrough: number;
   candleCount: number;
   levels: LiquidityLevel[];
+  agreement: TimeframeAgreement;
+  reason: string;
 };
 
 export type MultiTimeframeAnalysis = {
@@ -27,7 +31,7 @@ export function buildMultiTimeframeAnalysis(
 ): MultiTimeframeAnalysis {
   const plan = TIMEFRAME_PLANS[setupTimeframe];
   const ordered = [...new Set([...plan.context, plan.setup, plan.confirmation])];
-  const summaries = ordered.map((timeframe): TimeframeSummary => {
+  const raw = ordered.map((timeframe): Omit<TimeframeSummary, "agreement" | "reason"> => {
     const candles = datasets.get(timeframe) || [];
     return {
       timeframe,
@@ -38,9 +42,9 @@ export function buildMultiTimeframeAnalysis(
       levels: detectLiquidityLevels(candles, timeframe, null, 8),
     };
   });
-  const setup = summaries.find((item) => item.timeframe === plan.setup)!;
-  const context = summaries.filter((item) => item.role === "context");
-  const confirmation = summaries.find((item) => item.role === "confirmation");
+  const setup = raw.find((item) => item.timeframe === plan.setup)!;
+  const context = raw.filter((item) => item.role === "context");
+  const confirmation = raw.find((item) => item.role === "confirmation");
   const directional = context.map((item) => item.direction).filter((item) => item !== "range");
   const contextDirection: TimeframeDirection = directional.length ? directional[0] : "range";
   const conflict = directional.some((item) => item !== contextDirection) ||
@@ -49,6 +53,32 @@ export function buildMultiTimeframeAnalysis(
     (contextDirection === "range" || setup.direction === contextDirection) &&
     (!confirmation || confirmation.direction === "range" || confirmation.direction === setup.direction);
   const candidate = detectCandidate(datasets.get(plan.setup) || []);
+  const setupExpectedDirection = candidate?.direction === "LONG"
+    ? "bullish"
+    : candidate?.direction === "SHORT"
+      ? "bearish"
+      : setup.direction !== "range"
+        ? setup.direction
+        : null;
+  const summaries = raw.map((summary): TimeframeSummary => {
+    const agreement: TimeframeAgreement = !setupExpectedDirection || summary.direction === "range"
+      ? "neutral"
+      : summary.direction === setupExpectedDirection
+        ? "aligned"
+        : "conflict";
+    const reason = summary.role === "setup"
+      ? candidate
+        ? `Setup candle formed on ${summary.timeframe}m and points ${candidate.direction}`
+        : summary.direction === "range"
+          ? `Setup timeframe ${summary.timeframe}m is ranging and has no closed-candle setup`
+          : `Setup timeframe ${summary.timeframe}m trends ${summary.direction} but no closed-candle setup passed`
+      : summary.direction === "range"
+        ? `${summary.role} timeframe ${summary.timeframe}m is neutral/ranging and does not veto the setup`
+        : agreement === "aligned"
+          ? `${summary.role} timeframe ${summary.timeframe}m confirms the ${setupExpectedDirection} setup direction`
+          : `${summary.role} timeframe ${summary.timeframe}m conflicts with the ${setupExpectedDirection} setup direction`;
+    return { ...summary, agreement, reason };
+  });
   const allowed = Boolean(candidate?.accepted && aligned);
   const reasons = [
     `Context ${context.map((item) => `${item.timeframe}m ${item.direction}`).join(" + ")}`,

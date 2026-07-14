@@ -72,7 +72,7 @@ type ValidationPayload = {
   };
 };
 
-const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v4");
+const signalRepository = createBrowserSignalRepository<SignalRecord>("axiom-flow:signals:v5");
 
 export function LegacyCandleChart({
   candles,
@@ -257,6 +257,7 @@ export default function Terminal() {
         : null;
       const validationEvidence = profitability[`${symbol}:${interval}`];
       const validationDecision = validationEvidence?.decision;
+      const setupDecision = candidate ? validationDecision?.setupEligibility[candidate.setup] : null;
       const timeframeAllowed = mtfAnalysis?.symbol === symbol && mtfAnalysis.setupTimeframe === interval && mtfAnalysis.allowed;
       setSignals((current) => reconcileSignals(
         current,
@@ -272,7 +273,7 @@ export default function Terminal() {
         candidate?.accepted &&
         livePlan &&
         validationEvidence &&
-        validationDecision?.liveAllowed === true &&
+        setupDecision?.liveAllowed === true &&
         timeframeAllowed === true &&
         nextMarket.status !== "stale" &&
         nextMarket.status !== "error"
@@ -284,7 +285,7 @@ export default function Terminal() {
         const target = signalLevels.filter((level) => livePlan.direction === "LONG" ? level.price > livePlan.entry : level.price < livePlan.entry)
           .sort((a, b) => Math.abs(a.price - livePlan.entry) - Math.abs(b.price - livePlan.entry))[0] ?? null;
         const signalExplanation = explainMarket({ candles: nextCandles, market: nextMarket, levels: signalLevels, mtf: mtfAnalysis, validation: {
-          status: validationDecision.status, liveAllowed: validationDecision.liveAllowed,
+          status: setupDecision.status, liveAllowed: setupDecision.liveAllowed,
           expectancyR: validationEvidence.evidence.outOfSample.expectancyR,
           expectancyCiLow: validationEvidence.evidence.outOfSample.expectancyCiLow,
           profitFactor: validationEvidence.evidence.outOfSample.profitFactor,
@@ -326,7 +327,7 @@ export default function Terminal() {
                   reasons: candidate.reasons,
                   strategyVersion: STRATEGY.version,
                   parameterVersion: STRATEGY.parameterVersion,
-                  validationStatus: validationDecision.status,
+                  validationStatus: setupDecision.status,
                   validationCheckedAt: validationDecision.checkedAt,
                   marketRegime: candidate.regime,
                   confirmationCandle: { ...nextAnalysis.last },
@@ -351,6 +352,12 @@ export default function Terminal() {
                       slippageBpsPerSide: validationEvidence.evidence.assumptions.slippageBpsPerSide,
                       spreadBpsPerSide: validationEvidence.evidence.assumptions.spreadBpsPerSide,
                       fundingIncluded: validationEvidence.evidence.assumptions.fundingIncluded,
+                      fundingDataComplete: validationEvidence.evidence.assumptions.fundingDataComplete,
+                      fundingRates: validationEvidence.evidence.assumptions.fundingRates,
+                      fundingRatePages: validationEvidence.evidence.assumptions.fundingPages,
+                      fundingMarkPricePages: validationEvidence.evidence.assumptions.fundingMarkPricePages,
+                      fundingPriceModel: validationEvidence.evidence.assumptions.fundingPriceModel,
+                      terminalPositionPolicy: validationEvidence.evidence.assumptions.terminalPositionPolicy,
                     },
                     bySetup: Object.fromEntries(Object.entries(validationEvidence.evidence.bySetup).map(([name, metrics]) => [name, metricEvidence(metrics)])),
                     byRegime: Object.fromEntries(Object.entries(validationEvidence.evidence.byRegime).map(([name, metrics]) => [name, metricEvidence(metrics)])),
@@ -478,23 +485,24 @@ export default function Terminal() {
   const activeMtf = mtfAnalysis?.symbol === symbol && mtfAnalysis.setupTimeframe === interval ? mtfAnalysis : null;
   const validationVerdict = validation[`${symbol}:${interval}`];
   const profitabilityEvidence = profitability[`${symbol}:${interval}`];
+  const activeSetupDecision = analysis?.candidate ? profitabilityEvidence?.decision.setupEligibility[analysis.candidate.setup] : null;
   const chartLevels = [
     ...detectLiquidityLevels(candles, interval, activeMarket, 16),
     ...(activeMtf ? mtfLevels.filter((level) => level.sourceTimeframe !== interval) : []),
   ];
   const explanation = explainMarket({ candles, market: activeMarket, levels: chartLevels, mtf: activeMtf, validation: profitabilityEvidence ? {
-    status: profitabilityEvidence.decision.status,
-    liveAllowed: profitabilityEvidence.decision.liveAllowed,
-    expectancyR: profitabilityEvidence.evidence.outOfSample.expectancyR,
-    expectancyCiLow: profitabilityEvidence.evidence.outOfSample.expectancyCiLow,
-    profitFactor: profitabilityEvidence.evidence.outOfSample.profitFactor,
+    status: activeSetupDecision?.status ?? profitabilityEvidence.decision.status,
+    liveAllowed: activeSetupDecision?.liveAllowed ?? false,
+    expectancyR: activeSetupDecision?.metrics.outOfSample.expectancyR ?? profitabilityEvidence.evidence.outOfSample.expectancyR,
+    expectancyCiLow: activeSetupDecision?.metrics.outOfSample.expectancyCiLow ?? profitabilityEvidence.evidence.outOfSample.expectancyCiLow,
+    profitFactor: activeSetupDecision?.metrics.outOfSample.profitFactor ?? profitabilityEvidence.evidence.outOfSample.profitFactor,
   } : null });
   const price = +(activeMarket?.ticker.lastPrice || 0),
     change = +(activeMarket?.ticker.price24hPcnt || 0) * 100;
   const explainableScore = Math.round(explanation?.scoreComponents.reduce((sum, component) => sum + component.contribution, 0) ?? 0);
   const signalQualified = Boolean(
     analysis?.candidate?.accepted &&
-      profitabilityEvidence?.decision.liveAllowed &&
+      activeSetupDecision?.liveAllowed &&
       mtfAnalysis?.symbol === symbol &&
       mtfAnalysis.setupTimeframe === interval &&
       mtfAnalysis.allowed &&
@@ -588,12 +596,13 @@ export default function Terminal() {
                 symbol={symbol}
                 interval={interval as SupportedInterval}
                 livePrice={price}
-                fundingRate={Number(activeMarket?.ticker.fundingRate || 0)}
-                analysis={analysis}
-                liveCandle={liveCandle}
-                levels={chartLevels}
-                market={activeMarket}
-              />
+              fundingRate={Number(activeMarket?.ticker.fundingRate || 0)}
+              analysis={analysis}
+              liveCandle={liveCandle}
+              levels={chartLevels}
+              market={activeMarket}
+              signals={signals}
+            />
             ) : (
               <div className="chart-loading">
                 {activeMarket
@@ -641,11 +650,11 @@ export default function Terminal() {
                       ? analysis.candidate.rejectionReasons.join(" · ")
                       : activeMtf && !activeMtf.allowed
                         ? `MTF: ${activeMtf.verdict}. ${activeMtf.reasons.slice(0, 2).join(" · ")}`
-                      : profitabilityEvidence
-                        ? `${profitabilityEvidence.decision.status}: ${profitabilityEvidence.decision.gates.filter((gate) => !gate.passed).map((gate) => gate.reason).slice(0, 3).join(" · ")}`
+                      : activeSetupDecision
+                        ? `${analysis.candidate.setup} ${activeSetupDecision.status}: ${activeSetupDecision.gates.filter((gate) => !gate.passed).map((gate) => gate.reason).slice(0, 3).join(" · ")}`
                         : "Strategy validation is pending; live publication is disabled."
                     : signalQualified
-                      ? `Closed-candle setup confirmed. ${profitabilityEvidence?.decision.status}; OOS expectancy ${profitabilityEvidence?.evidence.outOfSample.expectancyR.toFixed(3)}R.`
+                      ? `Closed-candle setup confirmed. ${activeSetupDecision?.status}; setup OOS expectancy ${activeSetupDecision?.metrics.outOfSample.expectancyR.toFixed(3)}R.`
                       : `No supported setup on the latest closed candle. Manual report: ${validationVerdict ?? "NOT RUN"}.`}
                 </p>
               </div>

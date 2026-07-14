@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { rawToCandles, runAdvancedBacktest } from "@/lib/backtest-engine";
+import { rawToCandles } from "@/lib/backtest-engine";
 import { safeMessage } from "@/lib/bybit-client";
 import { fetchHistoricalCandles } from "@/lib/historical-data";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
 import { DATA_WINDOWS, isSupportedInterval, isSupportedSymbol } from "@/lib/strategy-config";
 import { evaluateProfitability } from "@/lib/strategy-validation";
 import { getCachedValidation, listCachedValidations, setCachedValidation, validationCacheKey } from "@/lib/validation-cache";
+import { runFundedBacktest } from "@/lib/funded-backtest";
 
 export const maxDuration = 60;
 
@@ -25,7 +26,7 @@ export async function GET(request: NextRequest) {
       const candles = rawToCandles(history.candles.map((item) => [
         String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
       ]), interval);
-      const result = runAdvancedBacktest(symbol, interval, candles);
+      const { result } = await runFundedBacktest(symbol, interval, candles);
       const calculatedAt = Date.now();
       const peers = listCachedValidations(calculatedAt).map((item) => item.result);
       cached = setCachedValidation(key, { result, decision: evaluateProfitability(result, calculatedAt, peers), calculatedAt });
@@ -41,8 +42,8 @@ export async function GET(request: NextRequest) {
       evidence: {
         candles: result.candles, from: result.from, to: result.to, train: result.train,
         validation: result.validation, outOfSample: result.outOfSample, assumptions: result.assumptions,
-        walkForward: result.walkForward, robustness: result.robustness, bySetup: result.bySetup,
-        byRegime: result.byRegime, byDirection: result.byDirection,
+        walkForward: result.walkForward, robustness: result.robustness, bySetup: result.partitions.outOfSample.bySetup,
+        byRegime: result.partitions.outOfSample.byRegime, byDirection: result.partitions.outOfSample.byDirection,
       },
     }, { headers: { "Cache-Control": "private, max-age=30" } });
   } catch (error) {

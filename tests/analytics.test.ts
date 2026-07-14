@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { atr, detectCandidate, ema, materializeExecutionPlan, normalizeCandles, type Candle, type RawCandle } from "../src/lib/market.ts";
-import { calculateMetrics, calculateRobustness, resolveTrade, runAdvancedBacktest, type BacktestTrade } from "../src/lib/backtest-engine.ts";
+import { calculateFundingCostR, calculateMetrics, calculateRobustness, resolveTrade, runAdvancedBacktest, type BacktestTrade } from "../src/lib/backtest-engine.ts";
 import { requireCandleList, requireList } from "../src/lib/bybit-client.ts";
 import { reconcileSignals, type StoredSignal } from "../src/lib/signal-store.ts";
 import { resolveHistoryLimit } from "../src/lib/historical-data.ts";
@@ -11,6 +11,9 @@ import { DATA_WINDOWS } from "../src/lib/strategy-config.ts";
 import { evaluateProfitability } from "../src/lib/strategy-validation.ts";
 import { detectMarketStructure, explainMarket } from "../src/lib/market-explanation.ts";
 import { buildCandleDecisionSnapshot } from "../src/lib/candle-decision.ts";
+import { fetchHistoricalFunding } from "../src/lib/historical-funding.ts";
+import { fetchHistoricalMarkPrices } from "../src/lib/historical-mark-price.ts";
+import { alignMarkerTime, buildChartAnnotationMarkers } from "../src/lib/chart-annotations.ts";
 import type { Market } from "../src/lib/market.ts";
 
 const step = 900_000;
@@ -100,6 +103,31 @@ test("explainable score components contribute on the public 0-100 scale", () => 
   const expected = explanation.scoreComponents.reduce((sum, item) => sum + item.score * item.weight, 0);
   assert.ok(total > 10 && total <= 100);
   assert.ok(Math.abs(total - expected) < 1e-9);
+  assert.ok(explanation.states);
+  assert.equal(explanation.states.funding.state, "neutral");
+});
+
+test("market explanation exposes explicit state fields and scenario invalidation", () => {
+  const candles = baseCandles(120);
+  candles[80] = { ...candles[80], h: 110, c: 104, v: 500 };
+  candles[84] = { ...candles[84], l: 101.5, c: 104.2, v: 450 };
+  const market = testMarket(candles);
+  market.ticker.fundingRate = "0.0005";
+  market.oi = [
+    { openInterest: "1020", timestamp: String(candles.at(-1)!.t) },
+    { openInterest: "1000", timestamp: String(candles.at(-2)!.t) },
+  ];
+  market.trades = [
+    { execId: "1", price: String(candles.at(-1)!.c), size: "10", side: "Buy", time: String(candles.at(-1)!.t) },
+    { execId: "2", price: String(candles.at(-1)!.c), size: "1", side: "Sell", time: String(candles.at(-1)!.t) },
+  ];
+  const levels = detectLiquidityLevels(candles, "15", null, 20);
+  const explanation = explainMarket({ candles, market, levels });
+  assert.ok(explanation);
+  assert.equal(explanation.states.openInterest.state, "opening");
+  assert.equal(explanation.states.funding.state, "crowded-longs");
+  assert.equal(explanation.states.orderFlow.state, "aggressive-buying");
+  assert.ok(explanation.scenarioInvalidation === null || explanation.scenarioInvalidation.type === "invalidation");
 });
 
 test("liquidity reclaim and momentum breakout detectors use only data through the signal index", () => {
@@ -123,8 +151,56 @@ test("same-candle stop and target resolves conservatively as stop and includes c
   assert.deepEqual(result, { resultR: -1.2, outcome: "STOP", exitIndex: 0 });
 });
 
+test("funding debits longs, credits shorts and uses only settlements inside the holding interval", () => {
+  const candles: Candle[] = [
+    { t: 0, o: 100, h: 101, l: 99, c: 100, v: 1 },
+    { t: step, o: 102, h: 103, l: 101, c: 102, v: 1 },
+    { t: step * 2, o: 104, h: 105, l: 103, c: 104, v: 1 },
+  ];
+  const points = [
+    { timestamp: step, rate: 0.001, markPrice: 110 },
+    { timestamp: step * 2, rate: -0.0005, markPrice: 90 },
+    { timestamp: step * 3, rate: 0.5 },
+  ];
+  const long = calculateFundingCostR({ points, candles, entryTime: 0, exitTime: step * 2, entry: 100, risk: 10, direction: "LONG" });
+  const short = calculateFundingCostR({ points, candles, entryTime: 0, exitTime: step * 2, entry: 100, risk: 10, direction: "SHORT" });
+  assert.equal(Number(long.costR.toFixed(6)), 0.0065);
+  assert.equal(Number(short.costR.toFixed(6)), -0.0065);
+  assert.equal(long.settlements, 2);
+});
+
+test("mark-price history paginates hourly data and proves every funding timestamp is covered", async () => {
+  const hour = 3_600_000;
+  const required = [hour, hour * 1_001];
+  let call = 0;
+  const fetcher = async () => {
+    const timestamp = required[call++];
+    return { list: [[String(timestamp), "100", "101", "99", "100"]] };
+  };
+  const series = await fetchHistoricalMarkPrices({ symbol: "BTCUSDT", timestamps: required, fetcher });
+  assert.equal(series.pages, 2);
+  assert.equal(series.complete, true);
+  assert.deepEqual(series.points.map((point) => point.timestamp), required);
+});
+
+test("funding history paginates backward, deduplicates and proves range completion", async () => {
+  const calls: string[] = [];
+  const fetcher = async (path: string) => {
+    calls.push(path);
+    const timestamps = calls.length === 1
+      ? Array.from({ length: 200 }, (_, index) => 1_000 - index)
+      : [800, 799];
+    return { list: timestamps.map((timestamp) => ({ symbol: "BTCUSDT", fundingRate: "0.0001", fundingRateTimestamp: String(timestamp) })) };
+  };
+  const series = await fetchHistoricalFunding({ symbol: "BTCUSDT", from: 799, to: 1_000, fetcher });
+  assert.equal(series.points.length, 202);
+  assert.equal(series.pages, 2);
+  assert.equal(series.complete, true);
+  assert.match(calls[1], /endTime=800/);
+});
+
 test("expectancy, profit factor and drawdown are numerically correct", () => {
-  const template = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, costR: 0.1, outcome: "TARGET" } as const;
+  const template = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, executionCostR: 0.1, fundingCostR: 0, fundingSettlements: 0, costR: 0.1, holdingCandles: 1, terminalAtSegmentEnd: false, outcome: "TARGET" } as const;
   const trades: BacktestTrade[] = [2, -1, -1, 2].map((resultR, index) => ({ ...template, signalTime: index * 3, resultR, outcome: resultR > 0 ? "TARGET" : "STOP" }));
   const result = calculateMetrics(trades);
   assert.equal(result.expectancyR, 0.5);
@@ -135,12 +211,25 @@ test("expectancy, profit factor and drawdown are numerically correct", () => {
 
 test("backtest exposes immutable 60/20/20 partitions and walk-forward folds", () => {
   const result = runAdvancedBacktest("BTCUSDT", "15", baseCandles(600));
-  assert.deepEqual(result.methodology, { trainPercent: 60, validationPercent: 20, testPercent: 20, strategyVersion: "2.0.0", parameterVersion: "2026-07-13" });
+  assert.deepEqual(result.methodology, { trainPercent: 60, validationPercent: 20, testPercent: 20, strategyVersion: "2.0.0", parameterVersion: "2026-07-14-setup-oos-v3" });
   assert.equal(result.validation.from, 360 * step);
   assert.equal(result.outOfSample.from, 480 * step);
   assert.equal(result.walkForward.length, 3);
   for (const trade of [...result.train.tradeLog, ...result.validation.tradeLog, ...result.outOfSample.tradeLog])
     assert.ok(trade.entryTime > trade.signalTime);
+});
+
+test("positions still open at a segment boundary are force-closed and reported", () => {
+  const candles = baseCandles(120);
+  const index = 118;
+  const priorHigh = Math.max(...candles.slice(index - 30, index).map((item) => item.h));
+  candles[index] = { ...candles[index], o: priorHigh - 0.02, l: priorHigh - 0.08, h: priorHigh + 0.25, c: priorHigh + 0.2, v: 200 };
+  candles[index + 1] = { ...candles[index + 1], o: priorHigh + 0.21, h: priorHigh + 0.23, l: priorHigh + 0.18, c: priorHigh + 0.2, v: 80 };
+  const result = runAdvancedBacktest("BTCUSDT", "15", candles, { funding: { points: [], from: 0, to: step * 120, pages: 1, complete: true, source: "Bybit V5 public funding history" } });
+  assert.equal(result.outOfSample.terminal.openPositionsExcluded, 0);
+  assert.equal(result.outOfSample.terminal.truncatedHorizonExits, 1);
+  assert.equal(result.outOfSample.tradeLog.at(-1)?.terminalAtSegmentEnd, true);
+  assert.equal(result.outOfSample.tradeLog.at(-1)?.outcome, "TIME_EXIT");
 });
 
 test("history purposes enforce separate configurable client and backtest bounds", () => {
@@ -180,6 +269,29 @@ test("multi-timeframe analysis returns honest no valid setup instead of unbounde
   assert.deepEqual(result.summaries.map((item) => item.timeframe), ["240", "60", "15", "5"]);
 });
 
+test("multi-timeframe summaries explain per-timeframe agreement and conflict", () => {
+  const context = baseCandles(100);
+  const setup = downCandles(100);
+  const confirmation = downCandles(100);
+  const index = 99;
+  const priorLow = Math.min(...setup.slice(index - 30, index).map((item) => item.l));
+  setup[index] = { ...setup[index], o: priorLow + 0.08, h: priorLow + 0.2, l: priorLow - 0.25, c: priorLow - 0.1, v: 180 };
+  const result = buildMultiTimeframeAnalysis("15", new Map([
+    ["240" as const, context],
+    ["60" as const, context],
+    ["15" as const, setup],
+    ["5" as const, confirmation],
+  ]));
+  const setupSummary = result.summaries.find((item) => item.role === "setup");
+  const contextSummary = result.summaries.find((item) => item.timeframe === "240");
+  assert.equal(result.alignment, "conflict");
+  assert.equal(result.allowed, false);
+  assert.equal(setupSummary?.agreement, "aligned");
+  assert.match(setupSummary?.reason || "", /Setup candle formed/);
+  assert.equal(contextSummary?.agreement, "conflict");
+  assert.match(contextSummary?.reason || "", /conflicts/);
+});
+
 test("short setup detection and execution plan are symmetric and use an executable entry", () => {
   const candles = baseCandles();
   const index = 70;
@@ -204,13 +316,22 @@ test("profitability filter blocks weak evidence and admits only robust independe
   const weak = runAdvancedBacktest("BTCUSDT", "15", baseCandles(600));
   assert.equal(evaluateProfitability(weak, 1).liveAllowed, false);
 
-  const template: BacktestTrade = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, costR: 0.1, resultR: 2, outcome: "TARGET" };
+  const template: BacktestTrade = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, executionCostR: 0.1, fundingCostR: 0, fundingSettlements: 0, costR: 0.1, holdingCandles: 1, terminalAtSegmentEnd: false, resultR: 2, outcome: "TARGET" };
   const trades = Array.from({ length: 40 }, (_, index) => ({ ...template, signalTime: index * 3, resultR: index % 2 ? -0.5 : 2, outcome: index % 2 ? "STOP" as const : "TARGET" as const }));
   const metrics = calculateMetrics(trades);
-  const segment = { ...metrics, from: 0, to: 100, tradeLog: trades };
+  const segment = { ...metrics, from: 0, to: 100, tradeLog: trades, terminal: { forcedTimeExits: 0, truncatedHorizonExits: 0, openPositionsExcluded: 0 as const } };
+  const sensitivity = Array.from({ length: 5 }, (_, index) => ({ scenario: `scenario-${index}`, trades: 40, expectancyR: 0.5, profitFactor: 2, maxDrawdownR: 3 }));
+  const setupBreakdown = { LIQUIDITY_RECLAIM_LONG: metrics };
   const robust = { ...weak, validation: segment, outOfSample: segment,
-    walkForward: [0, 1, 2].map((index) => ({ trainFrom: index, trainTo: index + 1, testFrom: index + 1, testTo: index + 2, train: metrics, test: metrics })),
-    robustness: { ...calculateRobustness(trades), sensitivity: Array.from({ length: 5 }, (_, index) => ({ scenario: `scenario-${index}`, trades: 40, expectancyR: 0.5, profitFactor: 2, maxDrawdownR: 3 })) },
+    assumptions: { ...weak.assumptions, fundingIncluded: true, fundingDataComplete: true, fundingRates: 10, fundingPages: 1 },
+    walkForward: [0, 1, 2].map((index) => ({ trainFrom: index, trainTo: index + 1, testFrom: index + 1, testTo: index + 2, train: segment, test: segment })),
+    robustness: { ...calculateRobustness(trades), sensitivity },
+    setupRobustness: { ...weak.setupRobustness, LIQUIDITY_RECLAIM_LONG: { ...calculateRobustness(trades), sensitivity } },
+    partitions: {
+      train: { bySetup: setupBreakdown, byRegime: { TREND_UP: metrics }, byDirection: { LONG: metrics } },
+      validation: { bySetup: setupBreakdown, byRegime: { TREND_UP: metrics }, byDirection: { LONG: metrics } },
+      outOfSample: { bySetup: setupBreakdown, byRegime: { TREND_UP: metrics }, byDirection: { LONG: metrics } },
+    },
   };
   const withoutPeers = evaluateProfitability(robust, 2);
   assert.equal(withoutPeers.liveAllowed, false);
@@ -223,6 +344,15 @@ test("profitability filter blocks weak evidence and admits only robust independe
   assert.equal(decision.status, "WALK_FORWARD_PASSED");
   assert.equal(decision.liveAllowed, true);
   assert.ok(decision.gates.every((gate) => gate.passed));
+  assert.equal(decision.setupEligibility.LIQUIDITY_RECLAIM_LONG.liveAllowed, true);
+  assert.equal(decision.setupEligibility.MOMENTUM_BREAKOUT_LONG.liveAllowed, false);
+  const mixedVersions = evaluateProfitability(robust, 2, [peers[0], { ...peers[1], methodology: { ...peers[1].methodology, parameterVersion: "stale-version" } }]);
+  assert.equal(mixedVersions.liveAllowed, false);
+  assert.equal(mixedVersions.crossMarket.results, 2);
+  const degradedTrain = { ...metrics, expectancyR: 1.5 };
+  const degraded = evaluateProfitability({ ...robust, train: { ...segment, expectancyR: 1.5 }, partitions: { ...robust.partitions, train: { ...robust.partitions.train, bySetup: { LIQUIDITY_RECLAIM_LONG: degradedTrain } } } }, 2, peers);
+  assert.equal(degraded.liveAllowed, false);
+  assert.ok(degraded.gates.some((gate) => gate.gate === "train-oos-degradation" && !gate.passed));
 });
 
 test("market structure emits timestamped explainable movement states", () => {
@@ -297,4 +427,93 @@ test("trend pullback setups require a trend-aligned EMA reaction", () => {
   const shortFast = ema(short.slice(0, index + 1).map((item) => item.c), 20)[index];
   short[index] = { ...short[index], o: shortFast + 0.02, h: shortFast + 0.08, l: shortFast - 0.12, c: shortFast - 0.07, v: 90 };
   assert.equal(detectCandidate(short, index)?.setup, "TREND_PULLBACK_SHORT");
+});
+
+test("signal reconciliation stores exact resolution timestamps and prices", () => {
+  const base: StoredSignal = {
+    id: "a",
+    symbol: "BTCUSDT",
+    interval: "15",
+    direction: "LONG",
+    price: 100,
+    stop: 99,
+    target: 102,
+    candleTime: 0,
+    status: "ACTIVE",
+  };
+  const stopped = reconcileSignals([base], "BTCUSDT", "15", 99, step, step, 12)[0];
+  assert.equal(stopped.status, "STOPPED");
+  assert.equal(stopped.resolvedAt, step);
+  assert.equal(stopped.resolvedPrice, 99);
+});
+
+test("chart annotations align timestamps to candles and expose structure, signals and sweeps", () => {
+  const candles = baseCandles(120);
+  candles[80] = { ...candles[80], h: 110, c: 104, v: 500 };
+  candles[84] = { ...candles[84], h: 110.02, c: 104.2, v: 500 };
+  candles[86] = { ...candles[86], h: 110.3, c: 109.7, o: 109.9, v: 420 };
+  const levels = detectLiquidityLevels(candles, "15", null, 20);
+  const events = detectMarketStructure(candles);
+  const candidate = detectCandidate(candles, 84);
+  const markers = buildChartAnnotationMarkers({
+    candles,
+    candidate,
+    levels,
+    structureEvents: events,
+    signals: [{
+      id: "signal-1",
+      signal: "LIQUIDITY_RECLAIM_LONG",
+      direction: "LONG",
+      candleTime: candles[84].t,
+      status: "TARGET_REACHED",
+      resolvedAt: candles[90].t + 123,
+    }],
+  });
+  assert.equal(alignMarkerTime(candles, candles[90].t + 123), candles[90].t);
+  assert.ok(markers.some((marker) => marker.text === "TP"));
+  assert.ok(markers.some((marker) => marker.text === "SWEEP"));
+  assert.ok(markers.some((marker) => ["HH", "IMP", "RANGE", "EXP", "COMP", "BOS", "CHOCH"].includes(marker.text)));
+});
+
+test("chart annotations expose bounded volume and open-interest markers", () => {
+  const candles = baseCandles(60);
+  candles[30] = { ...candles[30], v: 350 };
+  const market = testMarket(candles);
+  market.oi = [
+    { openInterest: "1015", timestamp: String(candles.at(-1)!.t) },
+    { openInterest: "1000", timestamp: String(candles.at(-2)!.t) },
+    { openInterest: "998", timestamp: String(candles.at(-3)!.t) },
+  ];
+  const markers = buildChartAnnotationMarkers({
+    candles,
+    candidate: null,
+    levels: [],
+    structureEvents: [],
+    signals: [],
+    market,
+    showVolumeMarkers: true,
+    showOpenInterestMarkers: true,
+  });
+  assert.ok(markers.some((marker) => marker.text === "VOL"));
+  assert.ok(markers.some((marker) => marker.text === "OI+"));
+});
+
+test("chart annotations expose explicit retest and pullback setup markers", () => {
+  const candles = baseCandles(120);
+  const retestIndex = 75;
+  const priorHigh = Math.max(...candles.slice(retestIndex - 31, retestIndex - 1).map((item) => item.h));
+  candles[retestIndex - 1] = { ...candles[retestIndex - 1], o: priorHigh - 0.03, l: priorHigh - 0.08, h: priorHigh + 0.25, c: priorHigh + 0.2, v: 180 };
+  candles[retestIndex] = { ...candles[retestIndex], o: priorHigh + 0.01, l: priorHigh - 0.03, h: priorHigh + 0.13, c: priorHigh + 0.09, v: 100 };
+  const pullbackIndex = 76;
+  const pullbackFast = ema(candles.slice(0, pullbackIndex + 1).map((item) => item.c), 20)[pullbackIndex];
+  candles[pullbackIndex] = { ...candles[pullbackIndex], o: pullbackFast - 0.02, l: pullbackFast - 0.08, h: pullbackFast + 0.12, c: pullbackFast + 0.07, v: 90 };
+  const markers = buildChartAnnotationMarkers({
+    candles,
+    candidate: null,
+    levels: [],
+    structureEvents: [],
+    signals: [],
+  });
+  assert.ok(markers.some((marker) => marker.text === "RETEST"));
+  assert.ok(markers.some((marker) => marker.text === "PULLBACK"));
 });

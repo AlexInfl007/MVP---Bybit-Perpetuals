@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { rawToCandles, runAdvancedBacktest } from "@/lib/backtest-engine";
+import { rawToCandles } from "@/lib/backtest-engine";
 import { safeMessage } from "@/lib/bybit-client";
 import { fetchHistoricalCandles } from "@/lib/historical-data";
 import { consumeRateLimit, requestKey } from "@/lib/rate-limit";
 import { DATA_WINDOWS, isSupportedInterval, isSupportedSymbol } from "@/lib/strategy-config";
 import { evaluateProfitability } from "@/lib/strategy-validation";
 import { getCachedValidation, listCachedValidations, setCachedValidation, validationCacheKey } from "@/lib/validation-cache";
+import { runFundedBacktest } from "@/lib/funded-backtest";
 
 export const maxDuration = 60;
 
@@ -35,7 +36,7 @@ export async function GET(request: NextRequest) {
       String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
     ]), interval);
     if (candles.length < 500) throw new Error(`Insufficient history: ${candles.length} candles`);
-    const result = runAdvancedBacktest(symbol, interval, candles);
+    const { result, funding } = await runFundedBacktest(symbol, interval, candles);
     const calculatedAt = Date.now();
     const peers = listCachedValidations(calculatedAt).map((item) => item.result);
     const decision = evaluateProfitability(result, calculatedAt, peers);
@@ -43,7 +44,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ ...result, profitability: decision, cache: { status: "miss", calculatedAt }, history: {
       requested: history.requested, loaded: candles.length, pages: history.pages,
       oldestTimestamp: history.oldestTimestamp, newestTimestamp: history.newestTimestamp,
-    } }, {
+    }, funding: { loaded: funding.points.length, ratePages: funding.pages, markPricePages: funding.markPricePages, complete: funding.complete, source: funding.source } }, {
       headers: { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=60", "Server-Timing": `history;dur=${Date.now() - startedAt}`, "X-Request-Id": requestId },
     });
   } catch (error) {

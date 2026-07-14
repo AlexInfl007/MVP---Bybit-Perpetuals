@@ -104,6 +104,8 @@ export function AdvancedBacktestView({
     ["MAX DRAWDOWN", `${metrics.maxDrawdownR.toFixed(1)}R`],
     ["SAMPLE CONFIDENCE", `${result.confidence.toFixed(0)}%`],
     ["CANDLES", result.candles.toLocaleString()],
+    ["FUNDING RATES", result.assumptions.fundingRates.toLocaleString()],
+    ["TERMINAL TIME EXITS", result.outOfSample.terminal.forcedTimeExits],
   ];
   return (
     <section className="feature-view">
@@ -143,8 +145,8 @@ export function AdvancedBacktestView({
         <div className="validation-card">
           <small>STRICT PROFITABILITY FILTER</small>
           <p>
-            Automatic live publication is allowed only when every independent
-            evidence and robustness gate passes.
+            Live publication is evaluated independently per setup. A setup is
+            allowed only when every one of its evidence and robustness gates passes.
           </p>
           <b className={result.profitability.liveAllowed ? "green" : "red"}>
             {result.profitability.liveAllowed
@@ -163,6 +165,17 @@ export function AdvancedBacktestView({
             <span>{gate.gate.replaceAll("-", " ").toUpperCase()}</span>
             <b className={gate.passed ? "green" : "red"}>{gate.passed ? "PASS" : "BLOCK"}</b>
             <span>{gate.reason}</span>
+          </div>
+        ))}
+      </div>
+      <div className="walk-forward">
+        <small>INDEPENDENT SETUP ELIGIBILITY · NO CROSS-SUBSIDY</small>
+        {Object.entries(result.profitability.setupEligibility ?? {}).map(([setup, eligibility]) => (
+          <div className="walk-row" key={setup}>
+            <span>{setup}</span>
+            <b>{eligibility.metrics.outOfSample.trades} OOS trades</b>
+            <b className={eligibility.liveAllowed ? "green" : "red"}>{eligibility.status.replaceAll("_", " ")}</b>
+            <span>{eligibility.metrics.outOfSample.expectancyR.toFixed(2)}R · PF {eligibility.metrics.outOfSample.profitFactor.toFixed(2)} · {eligibility.gates.filter((gate) => !gate.passed).length} blocked gates</span>
           </div>
         ))}
       </div>
@@ -188,14 +201,15 @@ export function AdvancedBacktestView({
         <div>
           <small>ENTRY MODEL</small>
           <p>
-            Trend-aligned liquidity reclaim or volume breakout. Entry is the
-            next candle open to avoid look-ahead bias.
+            Liquidity reclaim, momentum breakout, breakout-retest or trend
+            pullback. Entry is the next candle open to avoid look-ahead bias.
           </p>
         </div>
         <div>
           <small>COST MODEL</small>
           <p>
-            {result.assumptions.feeBpsPerSide} bps fee + {result.assumptions.slippageBpsPerSide} bps slippage + {result.assumptions.spreadBpsPerSide} bps half-spread per side. Funding is not included because matching historical funding to every holding interval is not yet implemented.
+            {result.assumptions.feeBpsPerSide} bps fee + {result.assumptions.slippageBpsPerSide} bps slippage + {result.assumptions.spreadBpsPerSide} bps half-spread per side.
+            {" "}Funding uses {result.assumptions.fundingRates.toLocaleString()} timestamped Bybit rates ({result.assumptions.fundingDataComplete ? "complete rate + mark-price coverage" : "incomplete coverage — live blocked"}) and the official hourly mark-price kline open at each settlement.
           </p>
         </div>
         <div>
@@ -203,7 +217,7 @@ export function AdvancedBacktestView({
           <p>
             ATR-aware stop, 2R target, maximum{" "}
             {result.assumptions.maxHoldingCandles} candles. Same-candle
-            stop/target resolves as stop.
+            stop/target resolves as stop. Positions still open at a segment boundary are force-closed at the last available candle close and counted as terminal time exits; none are silently excluded.
           </p>
         </div>
       </div>

@@ -34,14 +34,14 @@ export function MultiTimeframePanel({ symbol, interval, onLevels, onAnalysis }: 
       })
       .catch((reason) => {
         if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "MTF analysis unavailable");
-      })
+      });
     return () => controller.abort();
   }, [symbol, interval, key, onLevels, onAnalysis]);
 
   return (
     <section className="mtf-panel" aria-label="Multi-timeframe analysis">
       <div className="mtf-heading">
-        <div><small>MULTI-TIMEFRAME DECISION</small><b>{loading ? "LOADING CLOSED WINDOWS…" : analysis?.verdict || "UNAVAILABLE"}</b></div>
+        <div><small>MULTI-TIMEFRAME DECISION</small><b>{loading ? "LOADING CLOSED WINDOWS..." : analysis?.verdict || "UNAVAILABLE"}</b></div>
         <span className={`mtf-verdict ${analysis?.allowed ? "allowed" : "rejected"}`}>{analysis?.alignment || "pending"}</span>
       </div>
       {error ? <p className="mtf-error">{error}</p> : (
@@ -51,13 +51,14 @@ export function MultiTimeframePanel({ symbol, interval, onLevels, onAnalysis }: 
               <small>{summary.role.toUpperCase()} · {summary.timeframe}m</small>
               <b className={summary.direction}>{summary.direction}</b>
               <span>{summary.candleCount.toLocaleString()} closed candles</span>
+              <span>{summary.agreement} · {summary.reason}</span>
               <span>{summary.levels.length} relevant hypotheses</span>
               <ul>
                 {summary.levels.slice(0, 3).map((level) => (
                   <li key={level.id} title={level.reasons.join(" · ")}>
                     <span>{level.label} · {level.status}</span>
                     <b>{level.price.toLocaleString("en-US", { maximumFractionDigits: 4 })}</b>
-                    <em>{level.relevance}/100 · {level.touches} touches · {level.sweeps} sweeps</em>
+                    <em>{level.sourceTimeframe}m · {level.relevance}/100 · {level.touches} touches · {level.sweeps} sweeps · age {level.ageCandles} candles</em>
                   </li>
                 ))}
               </ul>

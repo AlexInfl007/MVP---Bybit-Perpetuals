@@ -1,5 +1,17 @@
 # Technical audit and implementation report
 
+## Funding-correctness iteration — 2026-07-14
+
+- Validation and live/scanner publication now operate on the active setup's own eligibility. All eight setup IDs have independent validation/OOS/degradation/walk-forward/stability/cost/sensitivity/cross-market gates, preventing cross-subsidy from the aggregate strategy or a different setup.
+- EMA, ATR and causal regimes are precomputed once and reused by every partition, fold, sensitivity scenario and setup report. The complete synthetic 50,000-candle engine run finished in 1.758 seconds (1,369 trades, six sensitivity scenarios and eight setup reports), proving compute does not block on quadratic indicator recalculation.
+- A cold real 50,000-candle Bybit route request exceeded the 180-second HTTP client timeout during remote pagination. This is recorded as network-bound rather than a successful 50k integration run; production-scale cold recomputation should run as a background job against shared durable history.
+- Backtests now paginate public Bybit funding-rate history and hourly mark-price klines, align both to each trade holding interval and apply signed funding in R units. Incomplete rate or mark-price coverage blocks live validation.
+- Open positions at train/validation/test boundaries are force-closed at the last available close and explicitly counted; no open position is silently omitted.
+- Profitability validation rejects excessive train→validation→test expectancy degradation and ignores cached peers from any different strategy or parameter version.
+- Robustness now includes an adverse 5-bps execution-price scenario in addition to cost, delay and target sensitivity.
+- Real BTCUSDT 15m / 15,000-candle evidence loaded 468 funding rates from 3 pages plus complete mark prices from 4 pages, applied 178 settlements and reported 0 excluded open positions. Untouched OOS remained negative: 160 trades, `-0.556R` expectancy and `0.395` profit factor, so live publication remains blocked.
+- Browser verification rendered funding coverage, terminal exits, degradation and adverse-entry gates without a framework error overlay. The deterministic suite increased to 25 tests.
+
 ## Evidence and cache validation iteration — 2026-07-14
 
 - Historical API pagination was runtime-verified with 15,000 closed BTCUSDT 15m candles: the first request used 15 Bybit pages and the second returned the same 15,000 rows from cache with zero network pages.

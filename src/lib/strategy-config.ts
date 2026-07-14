@@ -68,7 +68,7 @@ export const TIMEFRAME_PLANS: Record<SupportedInterval, TimeframePlan> = {
 
 export const STRATEGY = {
   version: "2.0.0",
-  parameterVersion: "2026-07-13",
+  parameterVersion: "2026-07-14-setup-oos-v3",
   historyWindow: 30,
   regimeWindow: 50,
   atrPeriod: 14,
@@ -108,6 +108,8 @@ export const VALIDATION_THRESHOLDS = {
   minimumCrossSymbolResults: 3,
   minimumCrossTimeframeResults: 2,
   minimumPositiveCrossMarketRatio: 0.5,
+  maximumTrainToTestExpectancyDropR: 0.5,
+  requireCompleteFundingHistory: true,
   cacheTtlMs: 24 * 60 * 60_000,
 } as const;
 

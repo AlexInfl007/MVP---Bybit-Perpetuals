@@ -20,20 +20,34 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { Analysis, Candle, Market } from "@/lib/market";
-import { formatPrice, compact } from "@/lib/market";
+import { compact, formatPrice } from "@/lib/market";
 import { buildCandleDecisionSnapshot } from "@/lib/candle-decision";
+import { buildChartAnnotationMarkers } from "@/lib/chart-annotations";
 import type { LiquidityLevel } from "@/lib/liquidity-analysis";
+import { detectMarketStructure } from "@/lib/market-explanation";
+import type { SignalRecord } from "@/components/terminal-views";
 import { DATA_WINDOWS, INTERVAL_MS, type SupportedInterval } from "@/lib/strategy-config";
 
 type LayerKey = "signals" | "liquidity" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes";
 const layerLabels: Record<LayerKey, string> = {
-  signals: "Signals", liquidity: "Estimated liquidity", swings: "Swing levels",
-  openInterest: "Open interest", volume: "Volume", funding: "Funding",
-  structure: "Market structure", higherTimeframes: "Higher TF levels",
+  signals: "Signals",
+  liquidity: "Estimated liquidity",
+  swings: "Swing levels",
+  openInterest: "Open interest",
+  volume: "Volume",
+  funding: "Funding",
+  structure: "Market structure",
+  higherTimeframes: "Higher TF levels",
 };
 const defaultLayers: Record<LayerKey, boolean> = {
-  signals: true, liquidity: true, swings: true, openInterest: false,
-  volume: true, funding: false, structure: true, higherTimeframes: true,
+  signals: true,
+  liquidity: true,
+  swings: true,
+  openInterest: false,
+  volume: true,
+  funding: false,
+  structure: true,
+  higherTimeframes: true,
 };
 
 type HistoryPayload = {
@@ -51,19 +65,24 @@ type MarketChartProps = {
   liveCandle: Candle | null;
   levels: LiquidityLevel[];
   market: Market;
+  signals: SignalRecord[];
 };
 
 const chartCandle = (item: Candle): CandlestickData<Time> => ({
   time: Math.floor(item.t / 1_000) as UTCTimestamp,
-  open: item.o, high: item.h, low: item.l, close: item.c,
+  open: item.o,
+  high: item.h,
+  low: item.l,
+  close: item.c,
 });
+
 const volumeBar = (item: Candle): HistogramData<Time> => ({
   time: Math.floor(item.t / 1_000) as UTCTimestamp,
   value: item.v,
   color: item.c >= item.o ? "rgba(19,217,155,.35)" : "rgba(244,91,119,.35)",
 });
 
-export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market }: MarketChartProps) {
+export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals }: MarketChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -89,7 +108,9 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     try {
       const saved = window.localStorage.getItem("axiom-flow:chart-layers:v1");
       return saved ? { ...defaultLayers, ...JSON.parse(saved) } : defaultLayers;
-    } catch { return defaultLayers; }
+    } catch {
+      return defaultLayers;
+    }
   });
   const loading = historyKey !== `${symbol}:${interval}`;
   const inspected = useMemo(() => {
@@ -97,6 +118,16 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     const index = candles.findIndex((candle) => candle.t === inspectedTimestamp);
     return buildCandleDecisionSnapshot(candles, index, interval, market);
   }, [candles, inspectedTimestamp, interval, market]);
+  const structureEvents = useMemo(() => detectMarketStructure(candles).slice(-18), [candles]);
+  const inspectedSignals = useMemo(() => {
+    if (inspectedTimestamp === null) return [];
+    return signals.filter((signal) =>
+      signal.symbol === symbol &&
+      signal.interval === interval &&
+      signal.candleTime <= inspectedTimestamp &&
+      (!signal.resolvedAt || signal.resolvedAt >= inspectedTimestamp),
+    ).slice(-4);
+  }, [inspectedTimestamp, interval, signals, symbol]);
 
   const fetchPage = useCallback(async (end?: number, signal?: AbortSignal) => {
     const query = new URLSearchParams({ symbol, interval, count: String(end ? DATA_WINDOWS.visiblePage : DATA_WINDOWS.visibleInitial) });
@@ -149,9 +180,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     }).catch((error) => {
       if (!controller.signal.aborted) setHistoryError(error instanceof Error ? error.message : "History unavailable");
     }).finally(() => {
-      if (!controller.signal.aborted) {
-        loadingRef.current = false;
-      }
+      if (!controller.signal.aborted) loadingRef.current = false;
     });
     return () => controller.abort();
   }, [fetchPage, symbol, interval]);
@@ -169,8 +198,12 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
     });
     const series = chart.addSeries(CandlestickSeries, {
-      upColor: "#13d99b", downColor: "#f45b77", borderVisible: false,
-      wickUpColor: "#13d99b", wickDownColor: "#f45b77", priceLineVisible: true,
+      upColor: "#13d99b",
+      downColor: "#f45b77",
+      borderVisible: false,
+      wickUpColor: "#13d99b",
+      wickDownColor: "#f45b77",
+      priceLineVisible: true,
     });
     const volume = chart.addSeries(HistogramSeries, { priceFormat: { type: "volume" }, priceScaleId: "volume" });
     chart.priceScale("volume").applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
@@ -226,14 +259,19 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     for (const line of priceLinesRef.current) series.removePriceLine(line);
     priceLinesRef.current = [];
     const visibleLevels = levels.filter((level) =>
-      level.status !== "invalidated" && level.status !== "consumed" &&
-      layers.liquidity && (layers.higherTimeframes || level.sourceTimeframe === interval) &&
+      level.status !== "invalidated" &&
+      level.status !== "consumed" &&
+      layers.liquidity &&
+      (layers.higherTimeframes || level.sourceTimeframe === interval) &&
       (layers.swings || !level.kind.startsWith("swing")),
     ).slice(0, 18);
     priceLinesRef.current.push(...visibleLevels.map((level) => series.createPriceLine({
-      price: level.price, color: level.status === "active" ? "#876cff" : "#796a9e",
-      lineWidth: level.relevance > 70 ? 2 : 1, lineStyle: LineStyle.Dashed,
-      axisLabelVisible: true, title: `${level.hypothesis} · ${level.sourceTimeframe}m · ${level.status}`,
+      price: level.price,
+      color: level.status === "active" ? "#876cff" : "#796a9e",
+      lineWidth: level.relevance > 70 ? 2 : 1,
+      lineStyle: LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: `${level.hypothesis} · ${level.sourceTimeframe}m · ${level.status}`,
     })));
     if (layers.signals && analysis?.candidate) {
       const signalLines = [
@@ -241,19 +279,22 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         [analysis.candidate.stop, "STOP", "#f05a78"],
         [analysis.candidate.target, "TARGET", "#17d89b"],
       ] as const;
-      priceLinesRef.current.push(...signalLines.map(([price, title, color]) => series.createPriceLine({ price, title, color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true })));
-      markersRef.current?.setMarkers([{
-        time: Math.floor(analysis.last.t / 1_000) as UTCTimestamp,
-        position: analysis.candidate.setup.includes("LONG") ? "belowBar" : "aboveBar",
-        color: "#a58fff", shape: "arrowUp", text: analysis.candidate.accepted ? "SETUP" : "FILTERED",
-      }]);
-    } else {
-      markersRef.current?.setMarkers(levels.filter((level) => level.sweeps > 0).slice(0, 8).flatMap((level) => [
-        { time: Math.floor(level.timestamp / 1_000) as UTCTimestamp, position: "aboveBar" as const, color: "#876cff", shape: "circle" as const, text: `${level.sourceTimeframe}m level` },
-        ...level.sweepTimestamps.slice(-2).map((timestamp) => ({ time: Math.floor(timestamp / 1_000) as UTCTimestamp, position: "aboveBar" as const, color: "#e3a55e", shape: "circle" as const, text: "SWEEP" })),
-      ]));
+      priceLinesRef.current.push(...signalLines.map(([price, title, color]) => (
+        series.createPriceLine({ price, title, color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true })
+      )));
     }
-  }, [analysis, interval, layers, levels]);
+    const markers = buildChartAnnotationMarkers({
+      candles,
+      candidate: layers.signals ? analysis?.candidate ?? null : null,
+      levels: layers.liquidity ? levels : [],
+      structureEvents: layers.structure ? structureEvents : [],
+      signals: layers.signals ? signals.filter((signal) => signal.symbol === symbol && signal.interval === interval) : [],
+      market,
+      showVolumeMarkers: layers.volume,
+      showOpenInterestMarkers: layers.openInterest,
+    }).map((marker) => ({ ...marker, time: Math.floor(marker.time / 1_000) as UTCTimestamp }));
+    markersRef.current?.setMarkers(markers);
+  }, [analysis, candles, interval, layers, levels, market, signals, structureEvents, symbol]);
 
   useEffect(() => {
     if (!liveCandle || !candleSeriesRef.current || !volumeSeriesRef.current) return;
@@ -264,11 +305,18 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   useEffect(() => {
     const series = candleSeriesRef.current;
     if (!series || !Number.isFinite(livePrice) || livePrice <= 0) return;
-    if (!liveLineRef.current) liveLineRef.current = series.createPriceLine({
-      price: livePrice, color: "#17d89b", lineWidth: 1, lineStyle: LineStyle.Solid,
-      axisLabelVisible: true, title: "LIVE",
-    });
-    else liveLineRef.current.applyOptions({ price: livePrice });
+    if (!liveLineRef.current) {
+      liveLineRef.current = series.createPriceLine({
+        price: livePrice,
+        color: "#17d89b",
+        lineWidth: 1,
+        lineStyle: LineStyle.Solid,
+        axisLabelVisible: true,
+        title: "LIVE",
+      });
+    } else {
+      liveLineRef.current.applyOptions({ price: livePrice });
+    }
   }, [livePrice]);
 
   useEffect(() => {
@@ -283,17 +331,24 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
 
   const toggleLayer = (key: LayerKey) => setLayers((current) => {
     const next = { ...current, [key]: !current[key] };
-    try { window.localStorage.setItem("axiom-flow:chart-layers:v1", JSON.stringify(next)); } catch { /* ignore */ }
+    try {
+      window.localStorage.setItem("axiom-flow:chart-layers:v1", JSON.stringify(next));
+    } catch {
+      // ignore localStorage failures
+    }
     return next;
   });
+
   const showBars = (count: number) => {
     const total = candlesRef.current.length;
     chartRef.current?.timeScale().setVisibleLogicalRange({ from: Math.max(0, total - count), to: total + 5 });
   };
+
   const toggleAutoScale = () => setAutoScale((current) => {
     chartRef.current?.priceScale("right").applyOptions({ autoScale: !current });
     return !current;
   });
+
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) shellRef.current?.requestFullscreen();
     else document.exitFullscreen();
@@ -305,7 +360,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         <div className="period-buttons" aria-label="Visible period">
           {[100, 250, 500, 1000].map((count) => <button key={count} onClick={() => showBars(count)}>{count}</button>)}
         </div>
-        <button onClick={() => chartRef.current?.timeScale().scrollToRealTime()} className="go-live">● Current price</button>
+        <button onClick={() => chartRef.current?.timeScale().scrollToRealTime()} className="go-live">Current price</button>
         <button onClick={toggleAutoScale}>{autoScale ? "Auto price" : "Manual price"}</button>
         <button onClick={toggleFullscreen}>Fullscreen</button>
         <span className="candle-countdown">Candle closes in {countdown}</span>
@@ -322,20 +377,33 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         {layers.structure && analysis && <span>Structure {analysis.regime}</span>}
       </div>
       {tooltip && <div className="ohlcv-tooltip">{tooltip}</div>}
-      {inspected && <div className="candle-inspector" aria-label="Candle inspector">
-        <div><small>CANDLE DECISION SNAPSHOT · NO FUTURE DATA</small><button onClick={() => setInspectedTimestamp(null)} aria-label="Close candle inspector">×</button></div>
-        <b>{new Date(inspected.timestamp).toLocaleString("ru-RU")} · {interval}m · {inspected.regime}</b>
-        <p>O {formatPrice(inspected.candle.o)} · H {formatPrice(inspected.candle.h)} · L {formatPrice(inspected.candle.l)} · C {formatPrice(inspected.candle.c)} · V {compact(inspected.candle.v)}</p>
-        <p>Relative volume {inspected.relativeVolume.toFixed(2)}x · ATR {formatPrice(inspected.atr)} ({inspected.atrPercent.toFixed(2)}%)</p>
-        <div className="inspector-evidence">
-          {[inspected.external.openInterest, inspected.external.funding, inspected.external.orderFlow].map((evidence) => <span key={evidence.source} className={evidence.status === "available" ? "gate-pass" : "gate-fail"} title={evidence.explanation}>{evidence.source}: {evidence.value ?? "UNAVAILABLE"}</span>)}
+      {inspected && (
+        <div className="candle-inspector" aria-label="Candle inspector">
+          <div><small>CANDLE DECISION SNAPSHOT · NO FUTURE DATA</small><button onClick={() => setInspectedTimestamp(null)} aria-label="Close candle inspector">×</button></div>
+          <b>{new Date(inspected.timestamp).toLocaleString("ru-RU")} · {interval}m · {inspected.regime}</b>
+          <p>O {formatPrice(inspected.candle.o)} · H {formatPrice(inspected.candle.h)} · L {formatPrice(inspected.candle.l)} · C {formatPrice(inspected.candle.c)} · V {compact(inspected.candle.v)}</p>
+          <p>Relative volume {inspected.relativeVolume.toFixed(2)}x · ATR {formatPrice(inspected.atr)} ({inspected.atrPercent.toFixed(2)}%)</p>
+          <div className="inspector-evidence">
+            {[inspected.external.openInterest, inspected.external.funding, inspected.external.orderFlow].map((evidence) => (
+              <span key={evidence.source} className={evidence.status === "available" ? "gate-pass" : "gate-fail"} title={evidence.explanation}>
+                {evidence.source}: {evidence.value ?? "UNAVAILABLE"}
+              </span>
+            ))}
+          </div>
+          <p>Structure: {inspected.structureEvents.slice(-3).map((event) => `${event.type} @ ${formatPrice(event.price)}`).join(" · ") || "no confirmed event"}</p>
+          <p>Nearest estimated liquidity: {inspected.nearestLiquidity.slice(0, 2).map((level) => `${level.label} ${formatPrice(level.price)} (${level.status})`).join(" · ") || "unavailable"}</p>
+          <p>Signals at this moment: {inspectedSignals.length ? inspectedSignals.map((signal) => `${signal.signal} ${signal.status}`).join(" · ") : "none active or unresolved at this candle"}</p>
+          <div className="inspector-gates">
+            {inspected.strategyConditions.map((gate) => (
+              <span key={gate.stage} className={gate.passed ? "gate-pass" : "gate-fail"}>
+                {gate.passed ? "PASS" : "FAIL"} · {gate.stage}: {gate.reason}
+              </span>
+            ))}
+          </div>
+          <p>{inspected.interpretation.join(" · ")}</p>
         </div>
-        <p>Structure: {inspected.structureEvents.slice(-3).map((event) => `${event.type} @ ${formatPrice(event.price)}`).join(" · ") || "no confirmed event"}</p>
-        <p>Nearest estimated liquidity: {inspected.nearestLiquidity.slice(0, 2).map((level) => `${level.label} ${formatPrice(level.price)} (${level.status})`).join(" · ") || "unavailable"}</p>
-        <div className="inspector-gates">{inspected.strategyConditions.map((gate) => <span key={gate.stage} className={gate.passed ? "gate-pass" : "gate-fail"}>{gate.passed ? "PASS" : "FAIL"} · {gate.stage}: {gate.reason}</span>)}</div>
-        <p>{inspected.interpretation.join(" · ")}</p>
-      </div>}
-      {(loading || loadingOlder) && <div className="history-loader">{loading ? "Loading visible history…" : "Loading older candles…"}</div>}
+      )}
+      {(loading || loadingOlder) && <div className="history-loader">{loading ? "Loading visible history..." : "Loading older candles..."}</div>}
       {historyError && <div className="chart-error">{historyError}</div>}
       <div className="chart-status">
         <span>{candles.length.toLocaleString()} candles in client buffer · max {DATA_WINDOWS.visibleClientMax.toLocaleString()}</span>

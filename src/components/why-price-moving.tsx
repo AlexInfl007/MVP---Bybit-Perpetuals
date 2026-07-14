@@ -4,7 +4,8 @@ import type { ExplanationFactor, MarketExplanation } from "@/lib/market-explanat
 import { formatPrice } from "@/lib/market";
 
 export function WhyPriceMoving({ explanation }: { explanation: MarketExplanation | null }) {
-  if (!explanation) return <section className="why-panel"><div className="why-heading"><div><small>WHY PRICE IS MOVING</small><b>Waiting for sufficient validated closed-candle context</b></div></div></section>;
+  if (!explanation)
+    return <section className="why-panel"><div className="why-heading"><div><small>WHY PRICE IS MOVING</small><b>Waiting for sufficient validated closed-candle context</b></div></div></section>;
   return (
     <section className="why-panel" aria-label="Why Price Is Moving">
       <div className="why-heading">
@@ -20,6 +21,10 @@ export function WhyPriceMoving({ explanation }: { explanation: MarketExplanation
         <State label="IMPULSE" value={explanation.shortTermImpulse} />
         <State label="HIGHER TF" value={explanation.higherTimeframeTrend} />
         <State label="VOLATILITY" value={explanation.volatilityState} />
+        <State label="LIQUIDITY STATE" value={explanation.states.liquidity.bias} />
+        <State label="OI STATE" value={explanation.states.openInterest.state} />
+        <State label="FUNDING STATE" value={explanation.states.funding.state} />
+        <State label="FLOW STATE" value={explanation.states.orderFlow.state} />
         <State label="DATA QUALITY" value={`${explanation.pressure.dataQuality.toFixed(0)}/100`} />
         <State label="ANALYSIS CONFIDENCE*" value={`${explanation.pressure.confidence.toFixed(0)}/100`} />
       </div>
@@ -39,9 +44,11 @@ export function WhyPriceMoving({ explanation }: { explanation: MarketExplanation
         </div>)}
       </div>
       <div className="why-notes">
+        <p><b>Liquidity state:</b> {explanation.states.liquidity.summary}</p>
         <p><b>OI:</b> {explanation.oiInterpretation}</p>
         <p><b>Funding:</b> {explanation.fundingInterpretation}</p>
         <p><b>Order flow:</b> {explanation.orderFlowInterpretation}</p>
+        <p><b>Scenario invalidation:</b> {explanation.scenarioInvalidation ? `${formatPrice(explanation.scenarioInvalidation.price)} · ${explanation.scenarioInvalidation.reason}` : "No directional invalidation reference is strong enough yet"}</p>
         <p><b>Contradictions:</b> {explanation.contradictions.join(" · ") || "No material contradiction detected"}</p>
         <p>* Confidence measures evidence agreement and data quality; it is not a calibrated probability of price direction.</p>
       </div>
