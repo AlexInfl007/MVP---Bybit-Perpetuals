@@ -28,9 +28,9 @@
 - Strategy lifecycle is explicit: `RESEARCH`, `BACKTESTING`, `OOS_FAILED`, `OOS_PASSED`, `WALK_FORWARD_PASSED`, `PAPER_TRADING`, `PAPER_FAILED`, `LIMITED_LIVE`, `LIVE_APPROVED`, `DEGRADED`, `PAUSED`, `DISABLED`. No code path automatically grants `LIVE_APPROVED`; even a passing paper sample stops at `LIMITED_LIVE` with `liveAllowed=false`.
 - Degradation monitoring tracks rolling expectancy, profit factor, win rate, drawdown, slippage, signal frequency, feature/regime drift, data quality and paper-vs-OOS alignment. Negative expectancy, excessive drawdown, OOS confidence-interval breach, uncovered regime, bad data or incomplete funding observation pauses the strategy.
 
-Local cache persistence uses the writable `.data` directory and falls back to process memory when the filesystem is read-only. A multi-instance/serverless deployment must provide shared durable database, KV or object storage; the bundled adapter is not cross-instance persistence.
+Phase 9 uses one asynchronous durable-store boundary for signal journals, paper trades, historical candles and validation evidence. Vercel/multi-instance production uses Upstash Redis REST; Docker/self-hosted production explicitly uses an atomic filesystem backend on a mounted `.data` volume. Production readiness fails with HTTP 503 when neither backend is configured—memory-only operation is never reported as ready.
 
-Paper trades are stored in browser `localStorage` for this phase. Closing the browser or losing connectivity prevents exact reconciliation during that interval; such gaps are marked as incomplete funding coverage and block qualification. No synthetic historical fill or funding price is substituted, and no exchange order is sent.
+The browser keeps `localStorage` as an immediate offline fallback and synchronizes bounded signal/paper snapshots through `/api/journal` under a random browser-held owner identifier. Server merges enforce immutable signal plans and append-only funding history. `/api/journal/reconcile` observes open paper trades every minute in configured deployments; observation gaps still mark funding coverage incomplete instead of inventing fills or mark prices. No exchange order is sent.
 
 Backtest funding uses the public Bybit V5 funding-history endpoint and the official hourly mark-price kline open at every settlement timestamp. Longs pay positive rates and shorts receive them; negative rates reverse that sign. Missing rate or mark-price coverage blocks validation. Positions still open at a partition boundary are force-closed at the last available close, reported as terminal time exits and never silently discarded.
 
@@ -52,6 +52,17 @@ npm run dev
 Откройте `http://localhost:3000`. API-ключ не нужен. Переменных окружения сейчас нет.
 
 Полная проверка: `npm run check`. После `npm run build` standalone production server запускается через `npm start`. Отдельные проверки: `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`.
+
+## Production deployment
+
+Copy `.env.example` into the deployment environment; never commit real values.
+
+- Vercel: provision Upstash Redis through Vercel Marketplace, set `PERSISTENCE_BACKEND=redis`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` and `CRON_SECRET`. `vercel.json` schedules daily validation and one-minute paper reconciliation. The selected Vercel plan must support the configured cron frequency.
+- Docker: set `CRON_SECRET`, then run `docker compose up --build -d`. Compose mounts the named `axiom-data` volume and starts a reconciliation sidecar that invokes the protected endpoint every minute.
+- `/api/ready` actively probes the configured backend. A 503 response means the instance must not receive production traffic.
+- GitHub Actions runs `npm ci`, the complete quality gate and an image build on pull requests and `main`.
+
+The journal owner UUID is pseudonymous browser isolation, not user authentication. The application stores no exchange API key and performs no live orders. A deployment that introduces accounts or private exchange data must add real authentication and authorization before enabling those features.
 
 ## Архитектура
 
@@ -98,7 +109,7 @@ Pipeline проверяет formation, confirmation, volume, regime, ATR и risk
 
 Статусы данных: `loading`, `live`, `stale`, `degraded`, `error`. Diagnostics показывает каждый gate и причину отказа. Data Health дополнительно показывает per-source freshness для order book / OI / funding / public trades, continuity закрытых свечей, snapshot delay, fallback/degraded sources и состояние history/validation cache. Новая live-публикация дополнительно блокируется, если critical market health не пройден или WebSocket находится в `stale`/`error`. Маршруты market и scanner используют выделенные helper-слои для snapshot/degradation/filtering logic, покрытые тестами на optional degradation, critical-source failure, MTF conflict и diagnostics aggregation. Candle explanation теперь также показывает timestamp-aligned public liquidation evidence, когда bounded snapshot действительно покрывает выбранную свечу. Confirmed signal сохраняет source candle, entry/stop/target, причины, score и версии стратегии/параметров.
 
-Текущий persistence adapter использует `localStorage` и переживает reload. На каждом свежем REST snapshot lifecycle детерминированно обновляется в `ACTIVE`, `CLOSED`, `INVALIDATED` или `EXPIRED`. Адаптер вынесен за `SignalRepository`, поэтому production DB можно добавить без изменения аналитики. Серверная multi-user история и reconciliation после выключенного клиента остаются следующей обязательной итерацией.
+Persistence использует server journal с shared Redis или mounted filesystem и сохраняет `localStorage` как мгновенный offline fallback. Сервер принимает только bounded snapshots, сохраняет immutable поля и forward-only lifecycle; cron продолжает paper reconciliation после закрытия браузера. Если наблюдение действительно пропущено, запись получает incomplete funding coverage и не квалифицирует стратегию.
 
 ## API и эксплуатация
 
@@ -107,10 +118,13 @@ Pipeline проверяет formation, confirmation, volume, regime, ATR и risk
 - `GET /api/market?symbol=BTCUSDT&interval=15` — market snapshot + source health.
 - `GET /api/backtest?symbol=BTCUSDT&interval=15` — historical report.
 - `POST /api/risk` — non-cacheable independent risk decision для immutable plan и реального account snapshot; setup profitability берётся только из server-side validation cache, а блокировка возвращает HTTP 422 с точными причинами.
+- `GET|PUT /api/journal` — private/no-store bounded signal and paper journal sync; requires `x-journal-owner` UUID and preserves immutable history.
+- `GET /api/journal/reconcile` — `CRON_SECRET`-protected server reconciliation of open paper trades using real public Bybit snapshots.
+- `GET /api/ready` — configuration and durable-persistence readiness probe; returns 503 without a working production backend.
 
 Symbol/timeframe ограничены whitelist. API имеют best-effort in-memory rate limit, request ID, safe errors, timeout и exponential backoff с jitter. Для нескольких serverless instances нужен distributed rate limiter.
 
-Docker: `docker compose up --build`.
+Docker: задайте `CRON_SECRET`, затем выполните `docker compose up --build -d`.
 
 ## History, MTF and chart architecture
 
@@ -136,8 +150,9 @@ Vercel: импортируйте репозиторий как Next.js project; 
 - Нет автоторговли и приватных API.
 - Scanner анализирует 8 активных рынков на 5m/15m/1h; автоматическая полная валидация каждой комбинации выполняется и кэшируется отдельно, чтобы не перегружать Bybit и интерфейс.
 - Backtest учитывает timestamped funding по публичной истории Bybit и mark-price на settlement; неполное покрытие funding/mark-price блокирует live validation.
-- Нет серверной БД и reconciliation фактических outcomes.
+- Серверный журнал не является системой учёта фактических биржевых сделок: он хранит только paper outcomes и публичные market observations под псевдонимным browser owner ID.
 - Нет приватного Bybit account feed: Risk-панель и `/api/risk` требуют реальные account/open-position значения; при их отсутствии live-сигнал блокируется.
 - In-memory rate limit не глобален в serverless.
+- Upstash Redis backend и Vercel cron требуют внешнего provision/configuration; без backend `/api/ready` намеренно возвращает 503.
 - График использует Lightweight Charts с lazy history, ограниченным клиентским буфером и инспектором; OI/funding/liquidation overlays строятся только из доступного bounded snapshot и пока не образуют полный архив производных данных для каждой прошлой свечи.
 - Историческая устойчивость стратегии не заявляется без достаточного untouched OOS результата.

@@ -1,5 +1,27 @@
 # Technical audit and implementation report
 
+## Phase 9 pre-fix audit — 2026-07-14
+
+- Signal and paper journals were browser-only. A reload survived, but another browser process, server restart or a closed client could not preserve/reconcile the authoritative lifecycle.
+- History and validation caches used synchronous local files with memory fallback. On multi-instance/serverless deployment they could diverge, and readiness still returned 200 when no durable backend existed.
+- The phase-8 UI exposed paper metrics but not persistence/sync health. Deployment files lacked a persistent Docker volume, backend healthcheck, reconciliation scheduler, security headers and CI quality gate.
+- Phase 9 is limited to final UI/accessibility, persistence, tests, deployment readiness and documentation. It does not add strategies, relax validation, enable live orders or alter the negative statistical result.
+
+### Phase 9 outcome
+
+- A lazy, build-safe durable-store boundary supports Upstash Redis REST for shared Vercel/multi-instance operation and atomic filesystem JSON for explicitly configured single-instance Docker/self-hosting. Redis writes use distributed owner locks; filesystem writes use serialized locks and atomic rename.
+- History and validation caches now use asynchronous durable reads/writes, retain legacy local files as a migration fallback and expose `memory+redis` or `memory+disk` honestly. A durable write failure aborts the operation instead of silently authorizing from memory.
+- `GET|PUT /api/journal` stores bounded pseudonymous-owner snapshots with rate/size limits and private no-store headers. Server merge rules reject changes to immutable signal/paper evidence, terminal-state rewrites, decreasing observation time and non-append-only funding history.
+- Browser state hydrates from the server, merges its immediate local fallback and debounces abortable writes. The Paper panel exposes sync/backend state with an accessible live status. Navigation gained an explicit label and button types.
+- The protected one-minute `/api/journal/reconcile` job batches owners, deduplicates symbol/timeframe market requests and reconciles open paper trades from real Bybit candles, order book and funding. Missing/unhealthy observations remain fail-closed and never become synthetic execution evidence.
+- `/api/ready` actively probes persistence and returns 503 in production without an explicit working backend. Docker uses a mounted named volume, healthcheck and reconciliation sidecar; Vercel config includes daily validation and minute reconciliation; GitHub Actions runs the complete quality gate and Docker image build.
+- Security headers disable framing/MIME sniffing and restrict referrer and device permissions. `.env.example` documents names only; no token, database credential or exchange key is committed.
+- Three persistence tests raise deterministic coverage from 60 to 63: durable JSON/set/locking, production fail-closed backend selection and immutable journal merge/client hydration.
+- `npm run check` passed ESLint, TypeScript, all 63 tests and the production build. Runtime verification returned page/readiness HTTP 200 with configured filesystem persistence, preserved a sentinel signal across a full server restart, accepted the authorized reconciliation job, emitted `nosniff`, and returned readiness HTTP 503 without a backend.
+- Docker image execution could not be verified because Docker Desktop's Linux daemon was not running (`dockerDesktopLinuxEngine` pipe absent). The checked Next standalone artifact is the artifact copied by the Dockerfile, Docker Compose config validation passed, and CI is configured to perform the actual image build where a daemon exists.
+- No production Vercel deployment or Upstash network write was performed because no project credentials/resource were provided. Deployment configuration is ready, but external provisioning remains an operator action.
+- The real strategy remains `OOS_FAILED` (`-0.431R`, PF `0.487`, 0/3 positive folds, 0/9 passing stress scenarios). No paper record is fabricated, no filter is lowered and live trading remains disabled.
+
 ## Phase 8 pre-fix audit — 2026-07-14
 
 - Phase 7 correctly required profitability and account-risk approval, but a future passing setup could still create a confirmed browser signal without a paper-execution stage or an explicit strategy lifecycle.

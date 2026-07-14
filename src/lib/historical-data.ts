@@ -61,7 +61,7 @@ export async function fetchHistoricalCandles({
     Math.floor(Date.now() / step) * step - 1,
   );
   const pageSize = DATA_WINDOWS.bybitPageSize;
-  const cached = getHistoryCache(symbol, interval);
+  const cached = await getHistoryCache(symbol, interval);
   const boundedCache = cached?.candles.filter((candle) => candle.t <= closedEnd) ?? [];
   const expectedLatest = Math.floor(Date.now() / step) * step - step;
   const cacheFresh = !end && boundedCache.at(-1)?.t === expectedLatest;
@@ -120,7 +120,7 @@ export async function fetchHistoricalCandles({
   }
   const merged = [...mergedRows.values()].sort((a, b) => a.t - b.t).slice(-Math.max(DATA_WINDOWS.backtestMax, DATA_WINDOWS.backtestContextMax));
   signal?.throwIfAborted();
-  const stored = setHistoryCache(symbol, interval, merged);
+  const stored = await setHistoryCache(symbol, interval, merged);
   const normalized = merged
     .filter((candle) => candle.t <= closedEnd)
     .sort((a, b) => a.t - b.t)

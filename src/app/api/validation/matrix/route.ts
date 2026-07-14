@@ -4,7 +4,7 @@ import { evaluateProfitability } from "@/lib/strategy-validation";
 import { getValidationCacheStats, listCachedValidations } from "@/lib/validation-cache";
 
 export async function GET() {
-  const cached = listCachedValidations().filter((item) =>
+  const cached = (await listCachedValidations()).filter((item) =>
     item.result.methodology.strategyVersion === STRATEGY.version &&
     item.result.methodology.parameterVersion === STRATEGY.parameterVersion &&
     item.result.methodology.backtestVersion === BACKTEST_CONFIG.version);
@@ -55,7 +55,7 @@ export async function GET() {
       requiredTimeframes: VALIDATION_THRESHOLDS.minimumCrossTimeframeResults,
       requiredPositiveRatio: VALIDATION_THRESHOLDS.minimumPositiveCrossMarketRatio,
     },
-    cache: getValidationCacheStats(),
+    cache: await getValidationCacheStats(),
     rows,
   }, { headers: { "Cache-Control": "private, max-age=30" } });
 }

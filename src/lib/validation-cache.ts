@@ -1,9 +1,9 @@
 import type { AdvancedBacktestResult } from "./backtest-engine.ts";
 import type { ProfitabilityDecision } from "./strategy-validation.ts";
 import { BACKTEST_CONFIG, STRATEGY, VALIDATION_THRESHOLDS } from "./strategy-config.ts";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
+import { addDurableSetMember, getDurableJson, getDurableSetMembers, getDurableStoreStatus, setDurableJson } from "./durable-store.ts";
 
 export type CachedValidation = {
   result: AdvancedBacktestResult;
@@ -15,10 +15,6 @@ const cache = new Map<string, CachedValidation>();
 const cacheDirectory = process.env.VALIDATION_CACHE_DIR || path.join(process.cwd(), ".data", "validation-cache");
 let hydrated = false;
 let diskAvailable = true;
-
-function filePath(key: string) {
-  return path.join(cacheDirectory, `${createHash("sha256").update(key).digest("hex")}.json`);
-}
 
 function hydrateDiskCache() {
   if (hydrated) return;
@@ -40,33 +36,45 @@ export function validationCacheKey(symbol: string, interval: string, candles: nu
   return [symbol, interval, candles, STRATEGY.version, STRATEGY.parameterVersion, BACKTEST_CONFIG.version].join(":");
 }
 
-export function getCachedValidation(key: string, now = Date.now()) {
+export async function getCachedValidation(key: string, now = Date.now()) {
   hydrateDiskCache();
-  const item = cache.get(key);
+  let item = cache.get(key);
+  if (!item) {
+    item = await getDurableJson<CachedValidation>(`validation:${key}`) ?? undefined;
+    if (item) cache.set(key, item);
+  }
   return item && now - item.calculatedAt <= VALIDATION_THRESHOLDS.cacheTtlMs ? item : null;
 }
 
-export function setCachedValidation(key: string, item: CachedValidation) {
+export async function setCachedValidation(key: string, item: CachedValidation) {
   hydrateDiskCache();
   cache.set(key, item);
   try {
-    mkdirSync(cacheDirectory, { recursive: true });
-    writeFileSync(filePath(key), JSON.stringify({ key, item }), "utf8");
+    await setDurableJson(`validation:${key}`, item);
+    await addDurableSetMember("validation-keys", key);
   } catch {
     diskAvailable = false;
+    throw new Error("Durable validation cache is unavailable");
   }
   return item;
 }
 
-export function listCachedValidations(now = Date.now()) {
+export async function listCachedValidations(now = Date.now()) {
   hydrateDiskCache();
+  const keys = await getDurableSetMembers("validation-keys");
+  await Promise.all(keys.map(async (key) => {
+    if (cache.has(key)) return;
+    const item = await getDurableJson<CachedValidation>(`validation:${key}`);
+    if (item) cache.set(key, item);
+  }));
   return [...cache.values()].filter((item) => now - item.calculatedAt <= VALIDATION_THRESHOLDS.cacheTtlMs);
 }
 
-export function getValidationCacheStats(now = Date.now()) {
-  const entries = listCachedValidations(now);
+export async function getValidationCacheStats(now = Date.now()) {
+  const entries = await listCachedValidations(now);
+  const persistence = getDurableStoreStatus();
   return {
-    storage: diskAvailable ? "memory+disk" as const : "memory-only" as const,
+    storage: persistence.backend === "redis" ? "memory+redis" as const : diskAvailable && persistence.configured ? "memory+disk" as const : "memory-only" as const,
     entries: entries.length,
     oldestCalculatedAt: entries.length ? Math.min(...entries.map((item) => item.calculatedAt)) : null,
     newestCalculatedAt: entries.length ? Math.max(...entries.map((item) => item.calculatedAt)) : null,

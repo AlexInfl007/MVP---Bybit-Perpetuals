@@ -10,13 +10,13 @@ export async function GET(request: NextRequest) {
   const interval = request.nextUrl.searchParams.get("interval") || "15";
   if (!isSupportedSymbol(symbol) || !isSupportedInterval(interval))
     return NextResponse.json({ error: "Unsupported symbol or interval" }, { status: 400 });
-  const exact = getCachedValidation(validationCacheKey(symbol, interval, DATA_WINDOWS.backtestMin));
+  const exact = await getCachedValidation(validationCacheKey(symbol, interval, DATA_WINDOWS.backtestMin));
   return NextResponse.json({
     symbol,
     interval,
-    history: getHistoryCacheStatus(symbol, interval),
+    history: await getHistoryCacheStatus(symbol, interval),
     validation: {
-      ...getValidationCacheStats(),
+      ...await getValidationCacheStats(),
       exact: exact ? { calculatedAt: exact.calculatedAt, status: exact.decision.status, liveAllowed: exact.decision.liveAllowed, candles: exact.result.candles } : null,
     },
   }, { headers: { "Cache-Control": "private, max-age=10" } });

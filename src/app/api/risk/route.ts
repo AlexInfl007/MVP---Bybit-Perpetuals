@@ -21,9 +21,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unsupported symbol, interval or setup" }, { status: 400 });
     if (STRATEGY_CATALOG[payload.setup].direction !== payload.plan?.direction)
       return NextResponse.json({ error: "Setup direction does not match the execution plan" }, { status: 400 });
-    const cached = getCachedValidation(validationCacheKey(payload.symbol, payload.interval, DATA_WINDOWS.backtestMin));
+    const cached = await getCachedValidation(validationCacheKey(payload.symbol, payload.interval, DATA_WINDOWS.backtestMin));
     const profitability = cached
-      ? evaluateProfitability(cached.result, Date.now(), listCachedValidations().filter((item) => item !== cached).map((item) => item.result)).setupEligibility[payload.setup]
+      ? evaluateProfitability(cached.result, Date.now(), (await listCachedValidations()).filter((item) => item !== cached).map((item) => item.result)).setupEligibility[payload.setup]
       : null;
     const decision = evaluateRisk({ ...payload, profitabilityApproved: profitability?.liveAllowed === true, now: Date.now() });
     return NextResponse.json({ ...decision, profitability: profitability ? { status: profitability.status, failedReasons: profitability.failedReasons } : { status: "NOT_VALIDATED", failedReasons: ["No current server-side setup validation exists"] } }, {

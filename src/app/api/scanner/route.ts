@@ -44,8 +44,8 @@ async function scanMarket({ symbol, interval }: ScanTask, signal?: AbortSignal):
     const candidate = detectCandidate(normalized.candles);
     const last = normalized.candles.at(-1)!;
     const range = normalized.candles.slice(-48);
-    const cached = getCachedValidation(validationCacheKey(symbol, interval, DATA_WINDOWS.backtestMin));
-    const cachedDecision = cached ? evaluateProfitability(cached.result, Date.now(), listCachedValidations().filter((item) => item !== cached).map((item) => item.result)) : null;
+    const cached = await getCachedValidation(validationCacheKey(symbol, interval, DATA_WINDOWS.backtestMin));
+    const cachedDecision = cached ? evaluateProfitability(cached.result, Date.now(), (await listCachedValidations()).filter((item) => item !== cached).map((item) => item.result)) : null;
     const setupDecision = candidate ? cachedDecision?.setupEligibility[candidate.setup] : null;
     return {
       symbol, interval, price: Number(ticker.lastPrice || last.c), regime: candidate?.regime ?? classifyRegime(normalized.candles),

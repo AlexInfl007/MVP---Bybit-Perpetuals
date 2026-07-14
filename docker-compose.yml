@@ -1,5 +1,27 @@
 services:
   terminal:
+    image: axiom-flow:local
     build: .
     ports: ["3000:3000"]
+    environment:
+      PERSISTENCE_BACKEND: filesystem
+      PERSISTENCE_DIR: /app/.data/shared-store
+      CRON_SECRET: ${CRON_SECRET:?Set CRON_SECRET before starting production}
+    volumes:
+      - axiom-data:/app/.data
     restart: unless-stopped
+  reconciler:
+    image: axiom-flow:local
+    depends_on:
+      terminal:
+        condition: service_healthy
+    environment:
+      CRON_SECRET: ${CRON_SECRET:?Set CRON_SECRET before starting production}
+    entrypoint: ["node", "-e"]
+    command:
+      - "const run=()=>fetch('http://terminal:3000/api/journal/reconcile',{headers:{authorization:'Bearer '+process.env.CRON_SECRET}}).then(r=>{if(!r.ok)throw new Error('HTTP '+r.status)}).catch(e=>console.error('[reconciler]',e.message));run();setInterval(run,60000)"
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+volumes:
+  axiom-data:

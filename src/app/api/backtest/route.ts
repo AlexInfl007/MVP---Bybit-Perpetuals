@@ -22,11 +22,11 @@ export async function GET(request: NextRequest) {
   const startedAt = Date.now();
   try {
     const cacheKey = validationCacheKey(symbol, interval, requested);
-    const cached = request.nextUrl.searchParams.get("refresh") === "1" ? null : getCachedValidation(cacheKey);
+    const cached = request.nextUrl.searchParams.get("refresh") === "1" ? null : await getCachedValidation(cacheKey);
     if (cached) {
-      const peers = listCachedValidations().filter((item) => item !== cached).map((item) => item.result);
+      const peers = (await listCachedValidations()).filter((item) => item !== cached).map((item) => item.result);
       const decision = evaluateProfitability(cached.result, Date.now(), peers);
-      setCachedValidation(cacheKey, { ...cached, decision });
+      await setCachedValidation(cacheKey, { ...cached, decision });
       return NextResponse.json({ ...cached.result, profitability: decision, cache: { status: "hit", calculatedAt: cached.calculatedAt } }, {
         headers: { "Cache-Control": "private, max-age=30", "X-Validation-Cache": "hit" },
       });
@@ -38,9 +38,9 @@ export async function GET(request: NextRequest) {
     if (candles.length < 500) throw new Error(`Insufficient history: ${candles.length} candles`);
     const { result, funding, mtf } = await runFundedBacktest(symbol, interval, candles, request.signal);
     const calculatedAt = Date.now();
-    const peers = listCachedValidations(calculatedAt).map((item) => item.result);
+    const peers = (await listCachedValidations(calculatedAt)).map((item) => item.result);
     const decision = evaluateProfitability(result, calculatedAt, peers);
-    setCachedValidation(cacheKey, { result, decision, calculatedAt });
+    await setCachedValidation(cacheKey, { result, decision, calculatedAt });
     return NextResponse.json({ ...result, profitability: decision, cache: { status: "miss", calculatedAt }, history: {
       requested: history.requested, loaded: candles.length, pages: history.pages,
       oldestTimestamp: history.oldestTimestamp, newestTimestamp: history.newestTimestamp,

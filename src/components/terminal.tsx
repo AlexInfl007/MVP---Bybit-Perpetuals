@@ -42,6 +42,7 @@ import { mergeMarketSnapshots } from "@/lib/market-state";
 import { conservativeCryptoCorrelationGroup, evaluateRisk, type AccountRiskState } from "@/lib/risk-engine";
 import { calculatePaperMetrics, createPaperTrade, evaluateDegradation, qualifyPaperTrading, reconcilePaperTrade, type PaperBacktestReference, type PaperTrade } from "@/lib/paper-trading";
 import { deriveStrategyLifecycle } from "@/lib/strategy-lifecycle";
+import { journalSyncState, loadServerJournal, mergeJournalClientRecords, saveServerJournal, type JournalSyncState } from "@/lib/journal-client";
 
 const tabs = ["Terminal", "Scanner", "Signals", "Paper", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
 const timeframes = [
@@ -237,6 +238,8 @@ export default function Terminal() {
     [tab, setTab] = useState<(typeof tabs)[number]>("Terminal"),
     [signals, setSignals] = useState<SignalRecord[]>(() => signalRepository.load()),
     [paperTrades, setPaperTrades] = useState<PaperTrade[]>(() => paperRepository.load()),
+    [journalSync, setJournalSync] = useState<JournalSyncState>({ status: "loading", backend: "unknown", shared: false, lastSyncedAt: null, message: "Loading persisted journal" }),
+    [journalHydrated, setJournalHydrated] = useState(false),
     [riskAccount, setRiskAccount] = useState<RiskAccountDraft>(emptyRiskAccount),
     [mtfLevels, setMtfLevels] = useState<LiquidityLevel[]>([]),
     [mtfAnalysis, setMtfAnalysis] = useState<MultiTimeframeAnalysis | null>(null),
@@ -249,6 +252,17 @@ export default function Terminal() {
   const signalsRef = useRef<SignalRecord[]>(signals);
   const paperTradesRef = useRef<PaperTrade[]>(paperTrades);
   useEffect(() => {
+    const controller = new AbortController();
+    loadServerJournal(controller.signal).then(({ snapshot, persistence }) => {
+      setSignals((current) => mergeJournalClientRecords(current, snapshot.signals).slice(0, 200));
+      setPaperTrades((current) => mergeJournalClientRecords(current, snapshot.paperTrades).slice(0, 500));
+      setJournalSync(journalSyncState(persistence, snapshot.updatedAt));
+    }).catch((reason) => {
+      if (!controller.signal.aborted) setJournalSync({ status: "local-only", backend: "unknown", shared: false, lastSyncedAt: null, message: reason instanceof Error ? reason.message : "Server persistence unavailable" });
+    }).finally(() => { if (!controller.signal.aborted) setJournalHydrated(true); });
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
     signalRepository.save(signals.slice(0, 200));
     signalsRef.current = signals;
   }, [signals]);
@@ -256,6 +270,18 @@ export default function Terminal() {
     paperRepository.save(paperTrades.slice(0, 500));
     paperTradesRef.current = paperTrades;
   }, [paperTrades]);
+  useEffect(() => {
+    if (!journalHydrated) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      saveServerJournal(signals, paperTrades, controller.signal).then(({ snapshot, persistence }) => {
+        setJournalSync(journalSyncState(persistence, snapshot.updatedAt));
+      }).catch((reason) => {
+        if (!controller.signal.aborted) setJournalSync((current) => ({ ...current, status: "error", message: reason instanceof Error ? reason.message : "Journal sync failed" }));
+      });
+    }, 750);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [journalHydrated, paperTrades, signals]);
   const load = useCallback(async () => {
     requestRef.current?.abort();
     const controller = new AbortController();
@@ -891,7 +917,7 @@ export default function Terminal() {
             />
           )}{" "}
           {tab === "Signals" && <SignalsView records={signals} />}{" "}
-          {tab === "Paper" && <PaperTradingView trades={paperTrades} lifecycle={activeStrategyLifecycle} degradation={activeDegradation} qualification={activePaperQualification} />}{" "}
+          {tab === "Paper" && <PaperTradingView trades={paperTrades} lifecycle={activeStrategyLifecycle} degradation={activeDegradation} qualification={activePaperQualification} persistence={journalSync} />}{" "}
           {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} />}{" "}
           {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} />}{" "}
           {tab === "Risk" && <RiskView draft={riskAccount} decision={activeRiskDecision} onChange={(field, value) => setRiskAccount((current) => ({ ...current, [field]: value }))} />}{" "}
@@ -934,9 +960,10 @@ function Header({
           <small>LIQUIDITY INTELLIGENCE</small>
         </div>
       </div>
-      <nav>
+      <nav aria-label="Terminal sections">
         {tabs.map((item) => (
           <button
+            type="button"
             className={tab === item ? "active" : ""}
             onClick={() => setTab(item)}
             aria-pressed={tab === item}

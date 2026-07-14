@@ -20,7 +20,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Unsupported symbol or interval" }, { status: 400 });
   const key = validationCacheKey(symbol, interval, requested);
   try {
-    let cached = getCachedValidation(key);
+    let cached = await getCachedValidation(key);
     if (!cached) {
       const history = await fetchHistoricalCandles({ symbol, interval, purpose: "backtest", requested, signal: request.signal });
       const candles = rawToCandles(history.candles.map((item) => [
@@ -28,13 +28,13 @@ export async function GET(request: NextRequest) {
       ]), interval);
       const { result } = await runFundedBacktest(symbol, interval, candles, request.signal);
       const calculatedAt = Date.now();
-      const peers = listCachedValidations(calculatedAt).map((item) => item.result);
-      cached = setCachedValidation(key, { result, decision: evaluateProfitability(result, calculatedAt, peers), calculatedAt });
+      const peers = (await listCachedValidations(calculatedAt)).map((item) => item.result);
+      cached = await setCachedValidation(key, { result, decision: evaluateProfitability(result, calculatedAt, peers), calculatedAt });
     }
     const { result, calculatedAt } = cached;
-    const peers = listCachedValidations().filter((item) => item !== cached).map((item) => item.result);
+    const peers = (await listCachedValidations()).filter((item) => item !== cached).map((item) => item.result);
     const decision = evaluateProfitability(result, Date.now(), peers);
-    setCachedValidation(key, { ...cached, decision });
+    await setCachedValidation(key, { ...cached, decision });
     return NextResponse.json({
       symbol, interval, strategyVersion: result.methodology.strategyVersion,
       parameterVersion: result.methodology.parameterVersion,

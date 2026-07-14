@@ -29,9 +29,9 @@ export async function GET(request: NextRequest) {
     ]), requestedInterval);
     const { result } = await runFundedBacktest(requestedSymbol, requestedInterval, candles, request.signal);
     const calculatedAt = Date.now();
-    const peers = listCachedValidations(calculatedAt).map((item) => item.result);
+    const peers = (await listCachedValidations(calculatedAt)).map((item) => item.result);
     const decision = evaluateProfitability(result, calculatedAt, peers);
-    setCachedValidation(validationCacheKey(requestedSymbol, requestedInterval, DATA_WINDOWS.backtestMin), { result, decision, calculatedAt });
+    await setCachedValidation(validationCacheKey(requestedSymbol, requestedInterval, DATA_WINDOWS.backtestMin), { result, decision, calculatedAt });
     return NextResponse.json({
       symbol: requestedSymbol, interval: requestedInterval, calculatedAt, candles: candles.length,
       status: decision.status, liveAllowed: decision.liveAllowed, crossMarket: decision.crossMarket,
