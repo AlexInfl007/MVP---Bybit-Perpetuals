@@ -22,11 +22,11 @@ export async function GET(request: NextRequest) {
   try {
     let cached = getCachedValidation(key);
     if (!cached) {
-      const history = await fetchHistoricalCandles({ symbol, interval, purpose: "backtest", requested });
+      const history = await fetchHistoricalCandles({ symbol, interval, purpose: "backtest", requested, signal: request.signal });
       const candles = rawToCandles(history.candles.map((item) => [
         String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
       ]), interval);
-      const { result } = await runFundedBacktest(symbol, interval, candles);
+      const { result } = await runFundedBacktest(symbol, interval, candles, request.signal);
       const calculatedAt = Date.now();
       const peers = listCachedValidations(calculatedAt).map((item) => item.result);
       cached = setCachedValidation(key, { result, decision: evaluateProfitability(result, calculatedAt, peers), calculatedAt });

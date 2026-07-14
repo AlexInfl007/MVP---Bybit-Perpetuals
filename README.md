@@ -2,6 +2,10 @@
 
 ## Current validation safety model (2026-07-14)
 
+- Phase 2 makes the data boundary fail closed: REST/WebSocket rows are validated per source and symbol, critical history must be aligned, fresh and continuous, and superseded requests cancel through remote pagination and cache writes.
+- REST and WebSocket state is selected per-source by timestamp and keeps the full 500-candle live analysis window. Historical endpoints expose explicit completeness/gap/duplicate/invalid/open-candle quality evidence.
+- Live and backtest share candidate and executable-plan code. Quotes beyond the original invalidation or more than `0.5R` from the planned entry are rejected; confirmed stops are not rewritten.
+- The current historical engine does not reproduce the live multi-timeframe veto. `live-backtest-parity` is therefore intentionally failed and live publication remains disabled until historical MTF parity is implemented and independently validated.
 - Live publication is closed by default and requires an automatic, versioned 15,000-candle validation result for the exact symbol/timeframe.
 - Every validation, untouched OOS, confidence-interval, profit-factor, drawdown, walk-forward, period-stability, profit-concentration, cost-stress and sensitivity gate must pass.
 - Those gates are evaluated independently for every setup ID; a profitable aggregate or another setup can never unlock an unproven setup.

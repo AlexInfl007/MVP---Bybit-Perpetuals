@@ -1,5 +1,25 @@
 # Technical audit and implementation report
 
+## Phase 2 pre-fix audit — 2026-07-14
+
+- UI cancellation stopped the local fetch but did not propagate an `AbortSignal` through Next route handlers to Bybit REST, historical pagination, funding or mark-price requests. Superseded work could therefore continue consuming rate limit and overwrite caches.
+- The REST boundary validated candles structurally but treated ticker, order-book, OI, ratio, funding and public-trade rows as generic objects. Symbol mixing, malformed numeric fields and invalid timestamps were not rejected consistently.
+- Candle normalization sorted and deduplicated rows but did not reject timestamps that were not aligned to the requested timeframe. Historical responses exposed no explicit continuity/completeness contract, and validation could run on a shorter-than-requested backtest window.
+- REST refresh merging retained WebSocket ticker/order-book values solely because the aggregate source string contained `WebSocket`. Their per-source timestamps were not updated, so stale WebSocket values could be presented under a fresh REST health report; the merge also truncated the 500-row analysis snapshot to 160 rows.
+- Live and backtest share feature and setup functions, but execution could silently move the stop after the executable quote had crossed the original invalidation. There was also no explicit validation evidence that the live MTF veto had been reproduced historically; publishing such a strategy would overstate live/backtest parity.
+- Phase 2 fixes these defects only. Professional chart work, new market-explanation logic, strategy expansion, risk-engine work and later phases remain out of scope.
+
+### Phase 2 outcome
+
+- Bybit REST and WebSocket payloads now pass source-specific numeric, timestamp and symbol checks. Cross-symbol rows, malformed book/trade/derivative data and unaligned candle timestamps are rejected instead of entering analysis.
+- Request cancellation now propagates from every relevant Next route through market/history/funding/mark-price pagination and aborts retries and cache writes for superseded work.
+- Historical responses expose completeness, gap, duplicate, invalid-row and open-candle evidence. Analysis rejects discontinuous critical history; backtests reject windows shorter than requested; persisted cache entries are revalidated before reuse.
+- REST/WebSocket state is merged per source timestamp, preserves the full 500-row live window and never labels stale WebSocket values with a fresh REST health timestamp. The pure WebSocket parser and merge policy have deterministic cross-symbol, malformed-payload and freshness tests.
+- Live and backtest keep the same candidate and executable-plan code. An executable quote that has crossed the original invalidation or drifted more than `0.5R` is rejected; the stop is never silently rewritten after confirmation.
+- Historical MTF parity is not implemented in phase 2. The validation contract records `multiTimeframeIncluded=false` and the new `live-backtest-parity` gate therefore keeps live publication disabled. This is an explicit fail-closed limitation for a later phase, not a profitability claim.
+- Verification passed: ESLint, TypeScript, 45 deterministic tests and the production build. Live Bybit REST checks returned 500 ETHUSDT 15m rows with all checked sources `live`, a complete 500-row history window with zero gaps, 8 scanner rows, and a funded 500-candle backtest classified `INSUFFICIENT_SAMPLE` with `liveAllowed=false`.
+- Direct Bybit WebSocket sign-off remains blocked by the host network policy on `stream.bybit.com:443`; schema/state behavior is covered deterministically, but end-to-end WSS success is not claimed.
+
 ## Phase 1 runtime audit — 2026-07-14
 
 - The full quality gate passed before runtime inspection: lint, TypeScript, 38 deterministic tests and the production build. After the runtime fix, the suite contains 39 deterministic tests.

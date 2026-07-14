@@ -16,13 +16,13 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Unsupported symbol or interval", requestId }, { status: 400 });
   try {
     const results = await Promise.allSettled([
-      fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=500`),
-      fetchBybit(`orderbook?category=linear&symbol=${symbol}&limit=50`),
-      fetchBybit(`tickers?category=linear&symbol=${symbol}`),
-      fetchBybit(`open-interest?category=linear&symbol=${symbol}&intervalTime=${OI_INTERVAL[interval]}&limit=3`),
-      fetchBybit(`account-ratio?category=linear&symbol=${symbol}&period=${RATIO_PERIOD[interval]}&limit=3`),
-      fetchBybit(`funding/history?category=linear&symbol=${symbol}&limit=3`),
-      fetchBybit(`recent-trade?category=linear&symbol=${symbol}&limit=60`),
+      fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=500`, 3, request.signal),
+      fetchBybit(`orderbook?category=linear&symbol=${symbol}&limit=50`, 3, request.signal),
+      fetchBybit(`tickers?category=linear&symbol=${symbol}`, 3, request.signal),
+      fetchBybit(`open-interest?category=linear&symbol=${symbol}&intervalTime=${OI_INTERVAL[interval]}&limit=3`, 3, request.signal),
+      fetchBybit(`account-ratio?category=linear&symbol=${symbol}&period=${RATIO_PERIOD[interval]}&limit=3`, 3, request.signal),
+      fetchBybit(`funding/history?category=linear&symbol=${symbol}&limit=3`, 3, request.signal),
+      fetchBybit(`recent-trade?category=linear&symbol=${symbol}&limit=60`, 3, request.signal),
     ]);
     const receivedAt = Date.now();
     const payload = assembleMarketSnapshot(results, symbol, interval, receivedAt);

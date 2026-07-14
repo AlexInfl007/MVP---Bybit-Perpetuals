@@ -23,11 +23,11 @@ export async function GET(request: NextRequest) {
   if (!isSupportedSymbol(requestedSymbol) || !isSupportedInterval(requestedInterval))
     return NextResponse.json({ error: "Unsupported symbol or interval" }, { status: 400 });
   try {
-    const history = await fetchHistoricalCandles({ symbol: requestedSymbol, interval: requestedInterval, purpose: "backtest", requested: DATA_WINDOWS.backtestMin });
+    const history = await fetchHistoricalCandles({ symbol: requestedSymbol, interval: requestedInterval, purpose: "backtest", requested: DATA_WINDOWS.backtestMin, signal: request.signal });
     const candles = rawToCandles(history.candles.map((item) => [
       String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
     ]), requestedInterval);
-    const { result } = await runFundedBacktest(requestedSymbol, requestedInterval, candles);
+    const { result } = await runFundedBacktest(requestedSymbol, requestedInterval, candles, request.signal);
     const calculatedAt = Date.now();
     const peers = listCachedValidations(calculatedAt).map((item) => item.result);
     const decision = evaluateProfitability(result, calculatedAt, peers);

@@ -2,9 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { atr, detectCandidate, ema, evaluateCriticalMarketHealth, materializeExecutionPlan, normalizeCandles, type Candle, type RawCandle } from "../src/lib/market.ts";
 import { calculateFundingCostR, calculateMetrics, calculateRobustness, resolveTrade, runAdvancedBacktest, type BacktestTrade } from "../src/lib/backtest-engine.ts";
-import { requireCandleList, requireList } from "../src/lib/bybit-client.ts";
+import { fetchBybit, requireCandleList, requireList, requireOpenInterest, requireTicker } from "../src/lib/bybit-client.ts";
 import { reconcileSignals, type StoredSignal } from "../src/lib/signal-store.ts";
-import { resolveHistoryLimit } from "../src/lib/historical-data.ts";
+import { assessHistoryQuality, resolveHistoryLimit, validateHistoryQuality } from "../src/lib/historical-data.ts";
 import { detectLiquidityLevels } from "../src/lib/liquidity-analysis.ts";
 import { buildMultiTimeframeAnalysis } from "../src/lib/multi-timeframe.ts";
 import { DATA_WINDOWS } from "../src/lib/strategy-config.ts";
@@ -17,6 +17,9 @@ import { alignMarkerTime, buildChartAnnotationMarkers } from "../src/lib/chart-a
 import { deriveDataHealthRows, getMarketSourceTimestamp } from "../src/lib/data-health.ts";
 import { assembleMarketSnapshot } from "../src/lib/market-route.ts";
 import { finalizeScannerRows, summarizeScannerDiagnostics } from "../src/lib/scanner-route.ts";
+import { parseBybitStreamMessage } from "../src/lib/bybit-stream.ts";
+import { mergeMarketSnapshots } from "../src/lib/market-state.ts";
+import { validateHistoryCacheEntry } from "../src/lib/history-cache.ts";
 import type { Market } from "../src/lib/market.ts";
 
 const step = 900_000;
@@ -54,7 +57,10 @@ function testMarket(candles: Candle[]): Market {
     funding: [{ fundingRate: "0.0001", fundingRateTimestamp: String(last.t) }],
     trades: [{ execId: "1", price: String(last.c), size: "2", side: "Buy", time: String(last.t) }],
     liquidations: [],
-    health: {},
+    health: {
+      klines: { status: "live", updatedAt: last.t + step },
+      ticker: { status: "live", updatedAt: last.t + step },
+    },
   };
 }
 
@@ -69,10 +75,36 @@ test("normalization sorts, deduplicates, rejects invalid OHLC and removes the op
   assert.equal(result.gaps, 1);
 });
 
+test("normalization rejects candles that are not aligned to the requested timeframe", () => {
+  const result = normalizeCandles([raw(step + 1, 1, 2, 0.5, 1.5), raw(step * 2, 2, 3, 1, 2.5)], "15", step * 4, true);
+  assert.equal(result.invalid, 1);
+  assert.deepEqual(result.candles.map((candle) => candle.t), [step * 2]);
+});
+
 test("Bybit response validators reject malformed rows and preserve object lists", () => {
   assert.throws(() => requireCandleList({ list: [["1", "2"]] }), /schema mismatch/);
-  assert.deepEqual(requireCandleList({ list: [raw(0, 1, 2, 0.5, 1.5)] }), [raw(0, 1, 2, 0.5, 1.5)]);
+  assert.deepEqual(requireCandleList({ list: [raw(step, 1, 2, 0.5, 1.5)] }), [raw(step, 1, 2, 0.5, 1.5)]);
   assert.deepEqual(requireList({ list: [{ symbol: "BTCUSDT" }, null, []] }, "ticker"), [{ symbol: "BTCUSDT" }]);
+  const ticker = { symbol: "BTCUSDT", lastPrice: "100", price24hPcnt: "0.01", turnover24h: "1000", fundingRate: "0.0001", nextFundingTime: String(step * 2), openInterest: "10" };
+  assert.equal(requireTicker({ list: [ticker] }, "BTCUSDT").lastPrice, "100");
+  assert.throws(() => requireTicker({ list: [{ ...ticker, symbol: "ETHUSDT" }] }, "BTCUSDT"), /symbol mismatch/);
+  assert.deepEqual(requireOpenInterest({ symbol: "BTCUSDT", list: [{ openInterest: "10", timestamp: String(step) }] }, "BTCUSDT"), [{ openInterest: "10", timestamp: String(step) }]);
+  assert.throws(() => requireOpenInterest({ symbol: "ETHUSDT", list: [{ openInterest: "10", timestamp: String(step) }] }, "BTCUSDT"), /symbol mismatch/);
+});
+
+test("superseded Bybit requests abort before touching the network", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(() => fetchBybit("time", 3, controller.signal), (error: unknown) => error instanceof Error && error.name === "AbortError");
+});
+
+test("WebSocket parser rejects cross-symbol and malformed payloads", () => {
+  const receivedAt = step * 3;
+  assert.equal(parseBybitStreamMessage({ topic: "tickers.ETHUSDT", data: { lastPrice: "100" } }, "BTCUSDT", "15", receivedAt), null);
+  assert.equal(parseBybitStreamMessage({ topic: "kline.15.BTCUSDT", data: [{ start: step, open: "100", high: "99", low: "98", close: "100", volume: "1" }] }, "BTCUSDT", "15", receivedAt), null);
+  const update = parseBybitStreamMessage({ topic: "kline.15.BTCUSDT", data: [{ start: step, open: "100", high: "102", low: "99", close: "101", volume: "2", turnover: "201", confirm: true }] }, "BTCUSDT", "15", receivedAt);
+  assert.equal(update?.type, "kline");
+  assert.equal(update?.type === "kline" ? update.confirmed : false, true);
 });
 
 test("signal lifecycle reconciles active, target, stop and expiry deterministically", () => {
@@ -227,7 +259,7 @@ test("expectancy, profit factor and drawdown are numerically correct", () => {
 
 test("backtest exposes immutable 60/20/20 partitions and walk-forward folds", () => {
   const result = runAdvancedBacktest("BTCUSDT", "15", baseCandles(600));
-  assert.deepEqual(result.methodology, { trainPercent: 60, validationPercent: 20, testPercent: 20, strategyVersion: "2.0.0", parameterVersion: "2026-07-14-setup-oos-v3" });
+  assert.deepEqual(result.methodology, { trainPercent: 60, validationPercent: 20, testPercent: 20, strategyVersion: "2.1.0", parameterVersion: "2026-07-14-data-parity-v4" });
   assert.equal(result.validation.from, 360 * step);
   assert.equal(result.outOfSample.from, 480 * step);
   assert.equal(result.walkForward.length, 3);
@@ -255,6 +287,29 @@ test("history purposes enforce separate configurable client and backtest bounds"
   assert.equal(resolveHistoryLimit("live-macro"), DATA_WINDOWS.liveMacro);
   assert.equal(resolveHistoryLimit("backtest"), 30_000);
   assert.equal(resolveHistoryLimit("backtest", 99_000), 50_000);
+});
+
+test("history quality blocks gaps in live analysis and incomplete backtest windows", () => {
+  const candles = [
+    { t: step, o: 1, h: 2, l: 0.5, c: 1.5, v: 1 },
+    { t: step * 3, o: 2, h: 3, l: 1, c: 2.5, v: 1 },
+  ];
+  const quality = assessHistoryQuality(candles, step, 2);
+  assert.equal(quality.gaps, 1);
+  assert.equal(quality.complete, false);
+  assert.throws(() => validateHistoryQuality("live-medium", candles.length, 2, quality), /History gap/);
+  const short = assessHistoryQuality(candles.slice(0, 1), step, 2);
+  assert.throws(() => validateHistoryQuality("backtest", 1, 2, short), /Incomplete history/);
+  assert.doesNotThrow(() => validateHistoryQuality("visible", candles.length, 2, quality));
+});
+
+test("history cache rejects symbol mixing, unaligned timestamps and duplicate ordering", () => {
+  const candle = { t: step, o: 1, h: 2, l: 0.5, c: 1.5, v: 1 };
+  const entry = { symbol: "BTCUSDT", interval: "15", updatedAt: step * 2, candles: [candle] };
+  assert.ok(validateHistoryCacheEntry(entry, "BTCUSDT", "15"));
+  assert.equal(validateHistoryCacheEntry(entry, "ETHUSDT", "15"), null);
+  assert.equal(validateHistoryCacheEntry({ ...entry, candles: [{ ...candle, t: step + 1 }] }, "BTCUSDT", "15"), null);
+  assert.equal(validateHistoryCacheEntry({ ...entry, candles: [candle, candle] }, "BTCUSDT", "15"), null);
 });
 
 test("liquidity hypotheses expose provenance, age, interaction state and reasons", () => {
@@ -316,11 +371,15 @@ test("short setup detection and execution plan are symmetric and use an executab
   const candidate = detectCandidate(candles, index);
   assert.equal(candidate?.setup, "LIQUIDITY_RECLAIM_SHORT");
   assert.equal(candidate?.direction, "SHORT");
-  const plan = materializeExecutionPlan(candidate!, 105);
-  assert.equal(plan?.entry, 105);
+  const executableEntry = candidate!.entry + Math.abs(candidate!.stop - candidate!.entry) * 0.25;
+  const plan = materializeExecutionPlan(candidate!, executableEntry);
+  assert.equal(plan?.entry, executableEntry);
   assert.ok(plan!.stop > plan!.entry);
   assert.ok(plan!.target < plan!.entry);
   assert.equal(plan?.riskReward, 2);
+  assert.equal(plan?.stop, candidate?.stop);
+  assert.equal(materializeExecutionPlan(candidate!, candidate!.stop + 0.01), null);
+  assert.equal(materializeExecutionPlan(candidate!, candidate!.entry + Math.abs(candidate!.stop - candidate!.entry)), null);
 });
 
 test("short same-candle stop and target resolves conservatively as stop", () => {
@@ -330,7 +389,9 @@ test("short same-candle stop and target resolves conservatively as stop", () => 
 
 test("profitability filter blocks weak evidence and admits only robust independent evidence", () => {
   const weak = runAdvancedBacktest("BTCUSDT", "15", baseCandles(600));
-  assert.equal(evaluateProfitability(weak, 1).liveAllowed, false);
+  const weakDecision = evaluateProfitability(weak, 1);
+  assert.equal(weakDecision.liveAllowed, false);
+  assert.ok(weakDecision.gates.some((gate) => gate.gate === "live-backtest-parity" && !gate.passed));
 
   const template: BacktestTrade = { setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "TREND_UP", signalTime: 0, entryTime: 1, exitTime: 2, entry: 100, stop: 99, target: 102, executionCostR: 0.1, fundingCostR: 0, fundingSettlements: 0, costR: 0.1, holdingCandles: 1, terminalAtSegmentEnd: false, resultR: 2, outcome: "TARGET" };
   const trades = Array.from({ length: 40 }, (_, index) => ({ ...template, signalTime: index * 3, resultR: index % 2 ? -0.5 : 2, outcome: index % 2 ? "STOP" as const : "TARGET" as const }));
@@ -339,7 +400,7 @@ test("profitability filter blocks weak evidence and admits only robust independe
   const sensitivity = Array.from({ length: 5 }, (_, index) => ({ scenario: `scenario-${index}`, trades: 40, expectancyR: 0.5, profitFactor: 2, maxDrawdownR: 3 }));
   const setupBreakdown = { LIQUIDITY_RECLAIM_LONG: metrics };
   const robust = { ...weak, validation: segment, outOfSample: segment,
-    assumptions: { ...weak.assumptions, fundingIncluded: true, fundingDataComplete: true, fundingRates: 10, fundingPages: 1 },
+    assumptions: { ...weak.assumptions, fundingIncluded: true, fundingDataComplete: true, fundingRates: 10, fundingPages: 1, multiTimeframeIncluded: true },
     walkForward: [0, 1, 2].map((index) => ({ trainFrom: index, trainTo: index + 1, testFrom: index + 1, testTo: index + 2, train: segment, test: segment })),
     robustness: { ...calculateRobustness(trades), sensitivity },
     setupRobustness: { ...weak.setupRobustness, LIQUIDITY_RECLAIM_LONG: { ...calculateRobustness(trades), sensitivity } },
@@ -362,6 +423,9 @@ test("profitability filter blocks weak evidence and admits only robust independe
   assert.ok(decision.gates.every((gate) => gate.passed));
   assert.equal(decision.setupEligibility.LIQUIDITY_RECLAIM_LONG.liveAllowed, true);
   assert.equal(decision.setupEligibility.MOMENTUM_BREAKOUT_LONG.liveAllowed, false);
+  const setupOnly = evaluateProfitability({ ...robust, assumptions: { ...robust.assumptions, multiTimeframeIncluded: false } }, 2, peers);
+  assert.equal(setupOnly.liveAllowed, false);
+  assert.ok(setupOnly.gates.some((gate) => gate.gate === "live-backtest-parity" && !gate.passed));
   const mixedVersions = evaluateProfitability(robust, 2, [peers[0], { ...peers[1], methodology: { ...peers[1].methodology, parameterVersion: "stale-version" } }]);
   assert.equal(mixedVersions.liveAllowed, false);
   assert.equal(mixedVersions.crossMarket.results, 2);
@@ -580,36 +644,58 @@ test("data health derives per-source freshness, continuity and fallback rows fro
 
 test("critical market health gate blocks loading, stale and degraded critical sources", () => {
   const now = Date.now();
+  const latestClosedStart = Math.floor(now / step) * step - step;
   const candles = Array.from({ length: 90 }, (_, index) => {
-    const t = now - (90 - index) * step;
+    const t = latestClosedStart - (89 - index) * step;
     const o = 100 + index * 0.05;
     return { t, o, h: o + 0.14, l: o - 0.1, c: o + 0.06, v: 100 };
   });
   const market = testMarket(candles);
   const last = candles.at(-1)!;
-  assert.equal(evaluateCriticalMarketHealth(market, last).passed, true);
-  assert.equal(evaluateCriticalMarketHealth({ ...market, status: "loading" }, last).passed, false);
-  assert.equal(evaluateCriticalMarketHealth({ ...market, status: "stale" }, last).reason, "Market snapshot is stale");
-  assert.equal(evaluateCriticalMarketHealth({ ...market, health: { ...market.health, ticker: { status: "degraded", updatedAt: last.t, message: "Unavailable" } } }, last).passed, false);
-  assert.equal(evaluateCriticalMarketHealth(market, null).passed, false);
+  market.health.ticker = { status: "live", updatedAt: now };
+  assert.equal(evaluateCriticalMarketHealth(market, last, now).passed, true);
+  assert.equal(evaluateCriticalMarketHealth({ ...market, status: "loading" }, last, now).passed, false);
+  assert.equal(evaluateCriticalMarketHealth({ ...market, status: "stale" }, last, now).reason, "Market snapshot is stale");
+  assert.equal(evaluateCriticalMarketHealth({ ...market, health: { ...market.health, ticker: { status: "degraded", updatedAt: last.t, message: "Unavailable" } } }, last, now).passed, false);
+  assert.equal(evaluateCriticalMarketHealth({ ...market, health: { ...market.health, ticker: { status: "live", updatedAt: now - 30_000 } } }, last, now).reason, "Ticker data is stale");
+  assert.equal(evaluateCriticalMarketHealth(market, null, now).passed, false);
 });
 
 test("market snapshot assembly degrades optional Bybit sources but still returns a payload", () => {
+  const receivedAt = step * 4 + 10_000;
   const payload = assembleMarketSnapshot([
-    settled({ list: [raw(step * 3, 103, 104, 102, 103.5), raw(step * 2, 102, 103, 101, 102.5), raw(step, 101, 102, 100, 101.5)] }),
-    settled({ b: [["103.4", "10"]], a: [["103.6", "12"]], ts: String(step * 3) }),
-    settled({ list: [{ lastPrice: "103.5", price24hPcnt: "0.01", turnover24h: "1000000", fundingRate: "0.0001", nextFundingTime: String(step * 4), openInterest: "1000" }] }),
+    settled({ symbol: "BTCUSDT", list: [raw(step * 3, 103, 104, 102, 103.5), raw(step * 2, 102, 103, 101, 102.5), raw(step, 101, 102, 100, 101.5)] }),
+    settled({ s: "BTCUSDT", b: [["103.4", "10"]], a: [["103.6", "12"]], ts: String(receivedAt - 5_000) }),
+    settled({ list: [{ symbol: "BTCUSDT", lastPrice: "103.5", price24hPcnt: "0.01", turnover24h: "1000000", fundingRate: "0.0001", nextFundingTime: String(step * 5), openInterest: "1000" }] }),
     rejected("network down"),
-    settled({ list: [{ buyRatio: "0.5", sellRatio: "0.5", timestamp: String(step * 3) }] }),
+    settled({ list: [{ symbol: "BTCUSDT", buyRatio: "0.5", sellRatio: "0.5", timestamp: String(step * 3) }] }),
     rejected("network down"),
-    settled({ list: [{ execId: "1", price: "103.5", size: "1", side: "Buy", time: String(step * 3) }] }),
-  ], "BTCUSDT", "15", Date.now());
+    settled({ list: [{ symbol: "BTCUSDT", execId: "1", price: "103.5", size: "1", side: "Buy", time: String(receivedAt - 1_000) }] }),
+  ], "BTCUSDT", "15", receivedAt);
   assert.equal(payload.status, "degraded");
   assert.ok(payload.degraded.includes("open-interest"));
   assert.ok(payload.degraded.includes("funding-history"));
   assert.equal(payload.health.openInterest.status, "degraded");
   assert.equal(payload.health.funding.status, "degraded");
   assert.equal(payload.health.klines.status, "live");
+});
+
+test("REST and WebSocket merge keeps the full window and selects each source by timestamp", () => {
+  const candles = baseCandles(600);
+  const next = testMarket(candles);
+  next.receivedAt = candles.at(-1)!.t + step + 10_000;
+  next.ticker.lastPrice = "200";
+  next.health.ticker = { status: "live", updatedAt: next.receivedAt };
+  const current = testMarket(candles.slice(-160));
+  current.receivedAt = next.receivedAt - 1_000;
+  current.ticker.lastPrice = "100";
+  current.health.ticker = { status: "live", updatedAt: current.receivedAt };
+  const merged = mergeMarketSnapshots(current, next);
+  assert.equal(merged.klines.length, 500);
+  assert.equal(merged.ticker.lastPrice, "200");
+  assert.deepEqual(merged.klines.map((row) => Number(row[0])), [...merged.klines.map((row) => Number(row[0]))].sort((a, b) => b - a));
+  const websocketNewer = { ...current, receivedAt: next.receivedAt + 1_000, health: { ...current.health, ticker: { status: "live" as const, updatedAt: next.receivedAt + 1_000 } } };
+  assert.equal(mergeMarketSnapshots(websocketNewer, next).ticker.lastPrice, "100");
 });
 
 test("market snapshot assembly throws when an essential Bybit source is unavailable", () => {

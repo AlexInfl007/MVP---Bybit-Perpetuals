@@ -10,7 +10,7 @@ export type HistoricalMarkPriceSeries = {
   source: "Bybit V5 mark-price kline";
 };
 
-type MarkPriceFetcher = (path: string, attempts?: number) => Promise<BybitResult>;
+type MarkPriceFetcher = (path: string, attempts?: number, signal?: AbortSignal) => Promise<BybitResult>;
 const HOUR_MS = 3_600_000;
 const PAGE_SIZE = 1_000;
 
@@ -32,11 +32,13 @@ export async function fetchHistoricalMarkPrices({
   timestamps,
   fetcher = fetchBybit,
   concurrency = 4,
+  signal,
 }: {
   symbol: SupportedSymbol;
   timestamps: number[];
   fetcher?: MarkPriceFetcher;
   concurrency?: number;
+  signal?: AbortSignal;
 }): Promise<HistoricalMarkPriceSeries> {
   const required = [...new Set(timestamps.filter((timestamp) => Number.isFinite(timestamp) && timestamp > 0))].sort((a, b) => a - b);
   if (!required.length) return { points: [], pages: 0, complete: true, missingTimestamps: [], source: "Bybit V5 mark-price kline" };
@@ -49,9 +51,10 @@ export async function fetchHistoricalMarkPrices({
   for (let offset = 0; offset < pageCount; offset += concurrency) {
     const indexes = Array.from({ length: Math.min(concurrency, pageCount - offset) }, (_, index) => offset + index);
     const batches = await Promise.all(indexes.map(async (pageIndex) => {
+      signal?.throwIfAborted();
       const end = last - pageIndex * PAGE_SIZE * HOUR_MS;
       const limit = Math.min(PAGE_SIZE, target - pageIndex * PAGE_SIZE);
-      return normalizeMarkPriceRows(await fetcher(`mark-price-kline?category=linear&symbol=${symbol}&interval=60&end=${end}&limit=${limit}`));
+      return normalizeMarkPriceRows(await fetcher(`mark-price-kline?category=linear&symbol=${symbol}&interval=60&end=${end}&limit=${limit}`, 3, signal));
     }));
     for (const batch of batches) {
       pages += 1;

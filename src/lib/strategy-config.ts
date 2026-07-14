@@ -67,8 +67,8 @@ export const TIMEFRAME_PLANS: Record<SupportedInterval, TimeframePlan> = {
 };
 
 export const STRATEGY = {
-  version: "2.0.0",
-  parameterVersion: "2026-07-14-setup-oos-v3",
+  version: "2.1.0",
+  parameterVersion: "2026-07-14-data-parity-v4",
   historyWindow: 30,
   regimeWindow: 50,
   atrPeriod: 14,
@@ -84,6 +84,7 @@ export const STRATEGY = {
   targetR: 2,
   stopAtrMultiple: 1.2,
   maxHoldingCandles: 12,
+  maxEntryDriftR: 0.5,
   minRiskReward: 1.8,
   feeBpsPerSide: 6,
   slippageBpsPerSide: 2,
@@ -110,6 +111,7 @@ export const VALIDATION_THRESHOLDS = {
   minimumPositiveCrossMarketRatio: 0.5,
   maximumTrainToTestExpectancyDropR: 0.5,
   requireCompleteFundingHistory: true,
+  requireHistoricalMultiTimeframeParity: true,
   cacheTtlMs: 24 * 60 * 60_000,
 } as const;
 

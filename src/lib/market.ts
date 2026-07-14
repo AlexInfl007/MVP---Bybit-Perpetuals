@@ -135,6 +135,7 @@ export function normalizeCandles(
     return { candles: [], duplicates: 0, invalid: rows.length, gaps: 0, openCandles: 0 };
   const step = INTERVAL_MS[interval];
   const byTimestamp = new Map<number, Candle>();
+  const seenTimestamps = new Set<number>();
   let invalid = 0;
   let duplicates = 0;
   let openCandles = 0;
@@ -147,22 +148,24 @@ export function normalizeCandles(
       t: Number(row[0]), o: Number(row[1]), h: Number(row[2]), l: Number(row[3]),
       c: Number(row[4]), v: Number(row[5]), turnover: Number(row[6]),
     };
-    const valid = Number.isInteger(candle.t) && finitePositive(candle.o) &&
+    const valid = Number.isInteger(candle.t) && candle.t >= 0 && candle.t % step === 0 && finitePositive(candle.o) &&
       finitePositive(candle.h) && finitePositive(candle.l) && finitePositive(candle.c) &&
       Number.isFinite(candle.v) && candle.v >= 0 && candle.h >= Math.max(candle.o, candle.c) &&
       candle.l <= Math.min(candle.o, candle.c) && candle.h >= candle.l;
     if (!valid) { invalid += 1; continue; }
+    if (seenTimestamps.has(candle.t)) duplicates += 1;
+    seenTimestamps.add(candle.t);
     if (candle.t + step > now) {
       openCandles += 1;
       if (closedOnly) continue;
     }
-    if (byTimestamp.has(candle.t)) duplicates += 1;
     byTimestamp.set(candle.t, candle);
   }
   const candles = [...byTimestamp.values()].sort((a, b) => a.t - b.t);
   let gaps = 0;
   for (let index = 1; index < candles.length; index += 1)
-    if (candles[index].t - candles[index - 1].t !== step) gaps += 1;
+    if (candles[index].t - candles[index - 1].t !== step)
+      gaps += Math.max(1, Math.floor((candles[index].t - candles[index - 1].t) / step) - 1);
   return { candles, duplicates, invalid, gaps, openCandles };
 }
 
@@ -260,19 +263,20 @@ export function detectCandidate(candles: Candle[], index = candles.length - 1, s
 
 export function materializeExecutionPlan(candidate: Candidate, executableEntry: number): ExecutionPlan | null {
   if (!Number.isFinite(executableEntry) || executableEntry <= 0) return null;
-  const minimumRisk = executableEntry * 0.001;
-  const candidateRisk = candidate.direction === "LONG"
+  const originalRisk = Math.abs(candidate.entry - candidate.stop);
+  if (!(originalRisk > 0) || Math.abs(executableEntry - candidate.entry) > originalRisk * STRATEGY.maxEntryDriftR) return null;
+  const risk = candidate.direction === "LONG"
     ? executableEntry - candidate.stop
     : candidate.stop - executableEntry;
-  const risk = Math.max(minimumRisk, candidateRisk);
-  const stop = candidate.direction === "LONG" ? executableEntry - risk : executableEntry + risk;
+  if (!(risk > 0) || risk / executableEntry > 0.04) return null;
+  const stop = candidate.stop;
   const target = candidate.direction === "LONG"
     ? executableEntry + risk * STRATEGY.targetR
     : executableEntry - risk * STRATEGY.targetR;
   return { direction: candidate.direction, entry: executableEntry, stop, target, riskReward: STRATEGY.targetR };
 }
 
-export function evaluateCriticalMarketHealth(market: Market | null, lastClosedCandle: Candle | null): CriticalMarketHealthGate {
+export function evaluateCriticalMarketHealth(market: Market | null, lastClosedCandle: Candle | null, now = Date.now()): CriticalMarketHealthGate {
   if (!market) return { passed: false, reason: "Market snapshot unavailable" };
   if (market.status === "loading") return { passed: false, reason: "Market snapshot is still loading" };
   if (market.status === "stale") return { passed: false, reason: "Market snapshot is stale" };
@@ -281,14 +285,16 @@ export function evaluateCriticalMarketHealth(market: Market | null, lastClosedCa
   if (klinesStatus && klinesStatus !== "live") return { passed: false, reason: `Klines health is ${klinesStatus}` };
   const tickerStatus = market.health.ticker?.status;
   if (tickerStatus && tickerStatus !== "live") return { passed: false, reason: `Ticker health is ${tickerStatus}` };
+  const tickerUpdatedAt = market.health.ticker?.updatedAt;
+  if (!tickerUpdatedAt || now - tickerUpdatedAt > STRATEGY.staleAfterMs) return { passed: false, reason: "Ticker data is stale" };
   if (!lastClosedCandle) return { passed: false, reason: "No validated closed candle is available" };
   const interval = isSupportedInterval(market.interval) ? market.interval : "15";
   const step = INTERVAL_MS[interval];
-  if (Date.now() - (lastClosedCandle.t + step) > step * 2) return { passed: false, reason: "Last closed candle is stale" };
+  if (now - (lastClosedCandle.t + step) > step * 2) return { passed: false, reason: "Last closed candle is stale" };
   return { passed: true, reason: market.degraded.length ? `Optional degraded: ${market.degraded.join(", ")}` : "Critical market data is fresh" };
 }
 
-export function analyze(candles: Candle[], market: Market | null): Analysis | null {
+export function analyze(candles: Candle[], market: Market | null, now = Date.now()): Analysis | null {
   if (candles.length < STRATEGY.slowEma + 6 || !market) return null;
   const last = candles[candles.length - 1];
   const interval = isSupportedInterval(market.interval) ? market.interval : "15";
@@ -297,7 +303,7 @@ export function analyze(candles: Candle[], market: Market | null): Analysis | nu
   for (let index = 1; index < candles.length; index += 1)
     if (candles[index].t - candles[index - 1].t !== step) gaps += 1;
   const continuityPassed = gaps / Math.max(1, candles.length - 1) <= STRATEGY.maxGapRatio;
-  const freshnessPassed = Date.now() - (last.t + step) <= step * 2;
+  const freshnessPassed = now - (last.t + step) <= step * 2;
   const recent = candles.slice(-48, -1);
   const upper = Math.max(...recent.map((item) => item.h));
   const lower = Math.min(...recent.map((item) => item.l));
@@ -314,7 +320,7 @@ export function analyze(candles: Candle[], market: Market | null): Analysis | nu
   const momentum = (last.c / recent[0].o - 1) * 100;
   const volatility = atr(candles);
   const detected = detectCandidate(candles);
-  const healthGate = evaluateCriticalMarketHealth(market, last);
+  const healthGate = evaluateCriticalMarketHealth(market, last, now);
   const criticalDataPassed = continuityPassed && freshnessPassed && healthGate.passed;
   const candidate = detected ? {
     ...detected,

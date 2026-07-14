@@ -34,6 +34,7 @@ import {
 } from "@/hooks/use-bybit-stream";
 import { INTERVAL_MS, STRATEGY, type SupportedInterval } from "@/lib/strategy-config";
 import { createBrowserSignalRepository, reconcileSignals } from "@/lib/signal-store";
+import { mergeMarketSnapshots } from "@/lib/market-state";
 
 const tabs = ["Terminal", "Scanner", "Signals", "Diagnostics", "Data Health", "Backtest"] as const;
 const timeframes = [
@@ -220,35 +221,7 @@ export default function Terminal() {
       if (!response.ok) throw new Error(payload.error);
       const nextMarket = payload as Market;
       if (controller.signal.aborted) return;
-      setMarket((current) => {
-        if (
-          !current ||
-          current.symbol !== symbol ||
-          current.interval !== interval
-        )
-          return nextMarket;
-        const liveCandle = current.klines[0];
-        const klines = liveCandle
-          ? [
-              liveCandle,
-              ...nextMarket.klines.filter((item) => item[0] !== liveCandle[0]),
-            ].slice(0, 160)
-          : nextMarket.klines;
-        return {
-          ...nextMarket,
-          source: current.source.includes("WebSocket")
-            ? "Bybit REST + WebSocket"
-            : nextMarket.source,
-          receivedAt: Math.max(current.receivedAt, nextMarket.receivedAt),
-          ticker: current.source.includes("WebSocket")
-            ? current.ticker
-            : nextMarket.ticker,
-          orderbook: current.source.includes("WebSocket")
-            ? current.orderbook
-            : nextMarket.orderbook,
-          klines,
-        };
-      });
+      setMarket((current) => mergeMarketSnapshots(current, nextMarket));
       setError("");
       setLatency(Math.round(performance.now() - started));
       const nextCandles = parseCandles(nextMarket);
@@ -440,6 +413,7 @@ export default function Terminal() {
           source: "Bybit public WebSocket",
           receivedAt: event.receivedAt,
           ticker: { ...base.ticker, ...event.data },
+          health: { ...base.health, ticker: { status: "live", updatedAt: event.receivedAt } },
         };
       if (event.type === "orderbook")
         return {
@@ -447,6 +421,7 @@ export default function Terminal() {
           source: "Bybit public WebSocket",
           receivedAt: event.receivedAt,
           orderbook: { b: event.bids, a: event.asks, ts: event.receivedAt },
+          health: { ...base.health, orderbook: { status: "live", updatedAt: event.receivedAt } },
         };
       if (event.type === "liquidation")
         return {
@@ -454,6 +429,7 @@ export default function Terminal() {
           source: "Bybit public WebSocket",
           receivedAt: event.receivedAt,
           liquidations: [...event.items, ...base.liquidations].slice(0, 200),
+          health: { ...base.health, liquidations: { status: "live", updatedAt: event.receivedAt } },
         };
       const index = base.klines.findIndex(
         (item) => item[0] === event.candle[0],
@@ -476,6 +452,7 @@ export default function Terminal() {
               ? event.candle[4]
               : base.ticker.lastPrice,
         },
+        health: { ...base.health, klines: { status: "live", updatedAt: event.receivedAt } },
       };
     });
   const stream = useBybitStream(symbol, interval, handleStreamEvent);

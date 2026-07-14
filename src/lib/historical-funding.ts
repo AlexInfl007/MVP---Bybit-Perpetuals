@@ -19,7 +19,7 @@ export type HistoricalFundingSeries = {
   source: "Bybit V5 public funding history";
 };
 
-type FundingFetcher = (path: string, attempts?: number) => Promise<BybitResult>;
+type FundingFetcher = (path: string, attempts?: number, signal?: AbortSignal) => Promise<BybitResult>;
 
 export function normalizeFundingRows(result: BybitResult, symbol: string): HistoricalFundingPoint[] {
   const rows = requireList(result, "funding history");
@@ -39,12 +39,14 @@ export async function fetchHistoricalFunding({
   to,
   fetcher = fetchBybit,
   maxPages = 250,
+  signal,
 }: {
   symbol: SupportedSymbol;
   from: number;
   to: number;
   fetcher?: FundingFetcher;
   maxPages?: number;
+  signal?: AbortSignal;
 }): Promise<HistoricalFundingSeries> {
   if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to <= from)
     throw new Error("Invalid funding history range");
@@ -55,7 +57,8 @@ export async function fetchHistoricalFunding({
   let reachedStart = false;
 
   while (cursor >= from && pages < maxPages) {
-    const result = await fetcher(`funding/history?category=linear&symbol=${symbol}&endTime=${Math.floor(cursor)}&limit=200`);
+    signal?.throwIfAborted();
+    const result = await fetcher(`funding/history?category=linear&symbol=${symbol}&endTime=${Math.floor(cursor)}&limit=200`, 3, signal);
     const page = normalizeFundingRows(result, symbol);
     pages += 1;
     if (!page.length) {

@@ -91,6 +91,7 @@ export type AdvancedBacktestResult = {
     fundingRates: number;
     fundingPages: number;
     fundingMarkPricePages: number;
+    multiTimeframeIncluded: boolean;
     fundingPriceModel: "BYBIT_MARK_PRICE_KLINE_OPEN_AT_SETTLEMENT";
     terminalPositionPolicy: "FORCE_CLOSE_AT_LAST_AVAILABLE_CLOSE";
     sameCandlePolicy: "STOP_FIRST";
@@ -98,7 +99,7 @@ export type AdvancedBacktestResult = {
   methodology: { trainPercent: number; validationPercent: number; testPercent: number; strategyVersion: string; parameterVersion: string };
 };
 
-export type BacktestRunOptions = { funding?: HistoricalFundingSeries };
+export type BacktestRunOptions = { funding?: HistoricalFundingSeries; multiTimeframeIncluded?: boolean };
 
 const emptyMetrics = (): BacktestMetrics => ({
   trades: 0, wins: 0, losses: 0, winRate: 0, expectancyR: 0, profitFactor: 0,
@@ -403,6 +404,7 @@ export function runAdvancedBacktest(symbol: string, interval: string, candles: C
       fundingRates: options.funding?.points.length ?? 0,
       fundingPages: options.funding?.pages ?? 0,
       fundingMarkPricePages: options.funding?.markPricePages ?? 0,
+      multiTimeframeIncluded: options.multiTimeframeIncluded ?? false,
       fundingPriceModel: "BYBIT_MARK_PRICE_KLINE_OPEN_AT_SETTLEMENT",
       terminalPositionPolicy: "FORCE_CLOSE_AT_LAST_AVAILABLE_CLOSE",
       sameCandlePolicy: "STOP_FIRST",

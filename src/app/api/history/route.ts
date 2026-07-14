@@ -21,7 +21,7 @@ export async function GET(request: NextRequest) {
   if (!isSupportedSymbol(symbol) || !isSupportedInterval(interval) || !purpose || !Number.isFinite(count) || count < 0)
     return NextResponse.json({ error: "Unsupported symbol, interval, purpose or count" }, { status: 400 });
   try {
-    const history = await fetchHistoricalCandles({ symbol, interval, purpose, requested: count, end });
+    const history = await fetchHistoricalCandles({ symbol, interval, purpose, requested: count, end, signal: request.signal });
     return NextResponse.json(history, {
       headers: { "Cache-Control": purpose === "visible" ? "public, s-maxage=15, stale-while-revalidate=30" : "private, no-store" },
     });

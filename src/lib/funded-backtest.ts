@@ -8,17 +8,21 @@ export async function runFundedBacktest(
   symbol: SupportedSymbol,
   interval: SupportedInterval,
   candles: Candle[],
+  signal?: AbortSignal,
 ): Promise<{ result: AdvancedBacktestResult; funding: HistoricalFundingSeries }> {
   if (!candles.length) throw new Error("Insufficient history: 0 candles");
   const rateHistory = await fetchHistoricalFunding({
     symbol,
     from: candles[0].t,
     to: candles.at(-1)!.t + INTERVAL_MS[interval],
+    signal,
   });
   const markHistory = await fetchHistoricalMarkPrices({
     symbol,
     timestamps: rateHistory.points.map((point) => point.timestamp),
+    signal,
   });
+  signal?.throwIfAborted();
   const markByTimestamp = new Map(markHistory.points.map((point) => [point.timestamp, point.open]));
   const funding: HistoricalFundingSeries = {
     ...rateHistory,

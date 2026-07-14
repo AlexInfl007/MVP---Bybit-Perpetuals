@@ -21,7 +21,7 @@ export async function GET(request: NextRequest) {
     const histories = await Promise.all(timeframes.map(async (timeframe) => {
       const purpose: HistoryPurpose = timeframe === plan.setup ? "live-medium" :
         timeframe === plan.confirmation ? "live-local" : "live-macro";
-      return [timeframe, await fetchHistoricalCandles({ symbol, interval: timeframe, purpose })] as const;
+      return [timeframe, await fetchHistoricalCandles({ symbol, interval: timeframe, purpose, signal: request.signal })] as const;
     }));
     const datasets = new Map<SupportedInterval, Candle[]>();
     for (const [timeframe, history] of histories) datasets.set(timeframe, history.candles);

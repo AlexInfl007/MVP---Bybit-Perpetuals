@@ -18,6 +18,7 @@ export type HistoryResult = {
   newestTimestamp: number | null;
   nextEnd: number | null;
   exhausted: boolean;
+  quality: { complete: boolean; gaps: number; duplicates: number; invalid: number; openCandles: number };
   cache: { status: "hit" | "miss" | "incremental"; updatedAt: number | null };
 };
 
@@ -42,13 +43,16 @@ export async function fetchHistoricalCandles({
   purpose,
   requested,
   end,
+  signal,
 }: {
   symbol: SupportedSymbol;
   interval: SupportedInterval;
   purpose: HistoryPurpose;
   requested?: number;
   end?: number;
+  signal?: AbortSignal;
 }): Promise<HistoryResult> {
+  signal?.throwIfAborted();
   const target = resolveHistoryLimit(purpose, requested);
   const step = INTERVAL_MS[interval];
   const closedEnd = Math.min(
@@ -62,11 +66,14 @@ export async function fetchHistoricalCandles({
   const cacheFresh = !end && boundedCache.at(-1)?.t === expectedLatest;
   if (boundedCache.length >= target && (end !== undefined || cacheFresh)) {
     const selected = boundedCache.slice(-target);
+    const quality = assessHistoryQuality(selected, step, target, 0, 0, 0);
+    validateHistoryQuality(purpose, selected.length, target, quality);
     return {
       candles: selected, requested: target, pages: 0,
       oldestTimestamp: selected[0]?.t ?? null, newestTimestamp: selected.at(-1)?.t ?? null,
       nextEnd: selected[0] ? selected[0].t - 1 : null,
       exhausted: selected.length < target,
+      quality,
       cache: { status: "hit", updatedAt: cached?.updatedAt ?? null },
     };
   }
@@ -75,7 +82,7 @@ export async function fetchHistoricalCandles({
     : target;
   const fetchTarget = Math.min(target, missingRecent);
   const pageCount = Math.ceil(fetchTarget / pageSize);
-  const rows = new Map<string, RawCandle>();
+  const rows: RawCandle[] = [];
   let pages = 0;
 
   for (let offset = 0; offset < pageCount; offset += DATA_WINDOWS.historyConcurrency) {
@@ -84,23 +91,34 @@ export async function fetchHistoricalCandles({
       (_, index) => offset + index,
     );
     const batches = await Promise.all(indexes.map(async (pageIndex) => {
+      signal?.throwIfAborted();
       const pageEnd = closedEnd - pageIndex * pageSize * step;
       const limit = Math.min(pageSize, fetchTarget - pageIndex * pageSize);
       const result = await fetchBybit(
         `kline?category=linear&symbol=${symbol}&interval=${interval}&end=${pageEnd}&limit=${limit}`,
+        3,
+        signal,
       );
-      return requireCandleList(result) as RawCandle[];
+      return requireCandleList(result, symbol);
     }));
     for (const batch of batches) {
       pages += 1;
-      for (const row of batch) rows.set(row[0], row);
+      rows.push(...batch);
     }
   }
 
-  const fetched = normalizeCandles([...rows.values()], interval, Date.now(), true).candles;
+  signal?.throwIfAborted();
+  const fetchedNormalization = normalizeCandles(rows, interval, Date.now(), true);
+  const fetched = fetchedNormalization.candles;
   const mergedRows = new Map<number, Candle>();
-  for (const candle of [...(cached?.candles ?? []), ...fetched]) mergedRows.set(candle.t, candle);
+  let cacheOverlaps = 0;
+  for (const candle of cached?.candles ?? []) mergedRows.set(candle.t, candle);
+  for (const candle of fetched) {
+    if (mergedRows.has(candle.t)) cacheOverlaps += 1;
+    mergedRows.set(candle.t, candle);
+  }
   const merged = [...mergedRows.values()].sort((a, b) => a.t - b.t).slice(-DATA_WINDOWS.backtestMax);
+  signal?.throwIfAborted();
   const stored = setHistoryCache(symbol, interval, merged);
   const normalized = merged
     .filter((candle) => candle.t <= closedEnd)
@@ -108,6 +126,15 @@ export async function fetchHistoricalCandles({
     .slice(-target);
   const oldestTimestamp = normalized[0]?.t ?? null;
   const newestTimestamp = normalized.at(-1)?.t ?? null;
+  const quality = assessHistoryQuality(
+    normalized,
+    step,
+    target,
+    fetchedNormalization.duplicates + cacheOverlaps,
+    fetchedNormalization.invalid,
+    fetchedNormalization.openCandles,
+  );
+  validateHistoryQuality(purpose, normalized.length, target, quality);
   return {
     candles: normalized,
     requested: target,
@@ -116,6 +143,23 @@ export async function fetchHistoricalCandles({
     newestTimestamp,
     nextEnd: oldestTimestamp === null ? null : oldestTimestamp - 1,
     exhausted: normalized.length < target,
+    quality,
     cache: { status: cached ? "incremental" : "miss", updatedAt: stored.updatedAt },
   };
+}
+
+export function assessHistoryQuality(candles: Candle[], step: number, target: number, duplicates = 0, invalid = 0, openCandles = 0) {
+  let gaps = 0;
+  for (let index = 1; index < candles.length; index += 1) {
+    const difference = candles[index].t - candles[index - 1].t;
+    if (difference !== step) gaps += Math.max(1, Math.floor(difference / step) - 1);
+  }
+  return { complete: candles.length === target && gaps === 0 && invalid === 0, gaps, duplicates, invalid, openCandles };
+}
+
+export function validateHistoryQuality(purpose: HistoryPurpose, loaded: number, target: number, quality: HistoryResult["quality"]) {
+  if (purpose !== "visible" && (quality.gaps > 0 || quality.invalid > 0))
+    throw new Error(`History gap or invalid data: ${quality.gaps} gaps, ${quality.invalid} invalid rows`);
+  if (purpose === "backtest" && loaded < target)
+    throw new Error(`Incomplete history: ${loaded}/${target} closed candles`);
 }

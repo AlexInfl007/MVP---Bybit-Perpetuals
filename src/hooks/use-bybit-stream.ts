@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useEffectEvent, useState } from "react";
-import type { Market, RawCandle } from "@/lib/market";
+import { parseBybitStreamMessage, type StreamEvent } from "@/lib/bybit-stream";
 
 export type StreamStatus =
   | "connecting"
@@ -9,46 +9,9 @@ export type StreamStatus =
   | "reconnecting"
   | "stale"
   | "error";
-export type StreamEvent =
-  | {
-      type: "ticker";
-      symbol: string;
-      interval: string;
-      data: Partial<Market["ticker"]>;
-      receivedAt: number;
-    }
-  | {
-      type: "orderbook";
-      symbol: string;
-      interval: string;
-      bids: string[][];
-      asks: string[][];
-      receivedAt: number;
-    }
-  | {
-      type: "kline";
-      symbol: string;
-      interval: string;
-      candle: RawCandle;
-      receivedAt: number;
-    }
-  | {
-      type: "liquidation";
-      symbol: string;
-      interval: string;
-      items: Market["liquidations"];
-      receivedAt: number;
-    };
+export type { StreamEvent } from "@/lib/bybit-stream";
 
 type BookSide = Map<string, string>;
-type BybitMessage = {
-  topic?: string;
-  type?: "snapshot" | "delta";
-  ts?: number;
-  data?: unknown;
-  success?: boolean;
-};
-
 function applyBook(side: BookSide, updates: string[][]) {
   for (const [price, size] of updates) {
     if (+size === 0) side.delete(price);
@@ -117,41 +80,21 @@ export function useBybitStream(
         const receivedAt = Date.now();
         latestMessage = receivedAt;
         updateStatus("connected", receivedAt);
-        let parsed: BybitMessage;
+        let payload: unknown;
         try {
-          parsed = JSON.parse(message.data as string) as BybitMessage;
+          payload = JSON.parse(message.data as string) as unknown;
         } catch {
           return;
         }
-        if (!parsed.topic) return;
-        if (parsed.topic.startsWith("tickers.")) {
-          const data = parsed.data as Record<string, string>;
-          const ticker: Partial<Market["ticker"]> = {};
-          const tickerKeys = [
-            "lastPrice",
-            "price24hPcnt",
-            "turnover24h",
-            "fundingRate",
-            "nextFundingTime",
-            "openInterest",
-          ] as const;
-          for (const key of tickerKeys)
-            if (typeof data[key] === "string") ticker[key] = data[key];
-          emitEvent({
-            type: "ticker",
-            symbol,
-            interval,
-            receivedAt,
-            data: ticker,
-          });
-        } else if (parsed.topic.startsWith("orderbook.")) {
-          const data = parsed.data as { b?: string[][]; a?: string[][] };
-          if (parsed.type === "snapshot") {
+        const parsed = parseBybitStreamMessage(payload, symbol, interval, receivedAt);
+        if (!parsed) return;
+        if (parsed.type === "orderbook-update") {
+          if (parsed.snapshot) {
             bids.clear();
             asks.clear();
           }
-          applyBook(bids, data.b ?? []);
-          applyBook(asks, data.a ?? []);
+          applyBook(bids, parsed.bids);
+          applyBook(asks, parsed.asks);
           const sortedBids = [...bids.entries()]
             .sort((a, b) => +b[0] - +a[0])
             .slice(0, 50);
@@ -166,32 +109,7 @@ export function useBybitStream(
             asks: sortedAsks,
             receivedAt,
           });
-        } else if (parsed.topic.startsWith("allLiquidation.")) {
-          const items = (parsed.data as Array<Record<string, string | number>> || []).map((item) => ({
-            price: String(item.p ?? "0"), size: String(item.v ?? "0"), side: String(item.S ?? ""), time: String(item.T ?? receivedAt),
-          }));
-          emitEvent({ type: "liquidation", symbol, interval, receivedAt, items });
-        } else if (parsed.topic.startsWith("kline.")) {
-          const item = (
-            parsed.data as Array<Record<string, string | number>>
-          )?.[0];
-          if (!item) return;
-          emitEvent({
-            type: "kline",
-            symbol,
-            interval,
-            receivedAt,
-            candle: [
-              String(item.start),
-              String(item.open),
-              String(item.high),
-              String(item.low),
-              String(item.close),
-              String(item.volume),
-              String(item.turnover ?? "0"),
-            ],
-          });
-        }
+        } else emitEvent(parsed);
       };
       socket.onerror = () => updateStatus("error");
       socket.onclose = () => {

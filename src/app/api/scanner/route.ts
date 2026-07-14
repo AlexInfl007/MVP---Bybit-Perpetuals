@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { fetchBybit, requireCandleList, requireList, safeMessage } from "@/lib/bybit-client";
+import { fetchBybit, requireCandleList, requireTicker, safeMessage } from "@/lib/bybit-client";
 import { classifyRegime, detectCandidate, normalizeCandles, type Candle, type SetupId } from "@/lib/market";
 import { fetchHistoricalCandles, type HistoryPurpose } from "@/lib/historical-data";
 import { buildMultiTimeframeAnalysis } from "@/lib/multi-timeframe";
@@ -20,7 +20,7 @@ export async function GET(request: NextRequest) {
   const intervals = requested.length ? [...new Set(requested)].slice(0, 3) : ["15" as const];
   const tasks: ScanTask[] = SUPPORTED_SYMBOLS.flatMap((symbol) => intervals.map((interval) => ({ symbol, interval })));
   try {
-    const rawRows = await mapConcurrent(tasks, 4, scanMarket);
+    const rawRows = await mapConcurrent(tasks, 4, (task) => scanMarket(task, request.signal), request.signal);
     const rows = finalizeScannerRows(rawRows);
     const diagnostics = summarizeScannerDiagnostics(rows);
     return NextResponse.json({ generatedAt: Date.now(), intervals, rows, diagnostics }, {
@@ -31,16 +31,16 @@ export async function GET(request: NextRequest) {
   }
 }
 
-async function scanMarket({ symbol, interval }: ScanTask): Promise<ScanRow> {
+async function scanMarket({ symbol, interval }: ScanTask, signal?: AbortSignal): Promise<ScanRow> {
   try {
     const [klineResult, tickerResult, mtf] = await Promise.all([
-      fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=500`, 2),
-      fetchBybit(`tickers?category=linear&symbol=${symbol}`, 2),
-      loadScannerMultiTimeframe(symbol, interval),
+      fetchBybit(`kline?category=linear&symbol=${symbol}&interval=${interval}&limit=500`, 2, signal),
+      fetchBybit(`tickers?category=linear&symbol=${symbol}`, 2, signal),
+      loadScannerMultiTimeframe(symbol, interval, signal),
     ]);
-    const normalized = normalizeCandles(requireCandleList(klineResult) as Parameters<typeof normalizeCandles>[0], interval, Date.now(), true);
-    const ticker = requireList(tickerResult, "ticker")[0];
-    if (!ticker || normalized.candles.length < 60) throw new Error("Insufficient scanner data");
+    const normalized = normalizeCandles(requireCandleList(klineResult, symbol) as Parameters<typeof normalizeCandles>[0], interval, Date.now(), true);
+    const ticker = requireTicker(tickerResult, symbol);
+    if (normalized.candles.length < 60 || normalized.gaps > 0 || normalized.invalid > 0) throw new Error("Insufficient scanner data");
     const candidate = detectCandidate(normalized.candles);
     const last = normalized.candles.at(-1)!;
     const range = normalized.candles.slice(-48);
@@ -64,7 +64,7 @@ async function scanMarket({ symbol, interval }: ScanTask): Promise<ScanRow> {
   }
 }
 
-async function loadScannerMultiTimeframe(symbol: SupportedSymbol, interval: SupportedInterval) {
+async function loadScannerMultiTimeframe(symbol: SupportedSymbol, interval: SupportedInterval, signal?: AbortSignal) {
   const plan = TIMEFRAME_PLANS[interval];
   const timeframes = [...new Set([...plan.context, plan.setup, plan.confirmation])];
   const datasets = new Map<SupportedInterval, Candle[]>();
@@ -74,17 +74,18 @@ async function loadScannerMultiTimeframe(symbol: SupportedSymbol, interval: Supp
       : timeframe === plan.confirmation
         ? "live-local"
         : "live-macro";
-    return [timeframe, await fetchHistoricalCandles({ symbol, interval: timeframe, purpose })] as const;
+    return [timeframe, await fetchHistoricalCandles({ symbol, interval: timeframe, purpose, signal })] as const;
   }));
   for (const [timeframe, history] of histories) datasets.set(timeframe, history.candles);
   return buildMultiTimeframeAnalysis(interval, datasets);
 }
 
-async function mapConcurrent<T, R>(items: T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+async function mapConcurrent<T, R>(items: T[], concurrency: number, worker: (item: T) => Promise<R>, signal?: AbortSignal): Promise<R[]> {
   const output = new Array<R>(items.length);
   let cursor = 0;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (cursor < items.length) {
+      signal?.throwIfAborted();
       const index = cursor++;
       output[index] = await worker(items[index]);
     }

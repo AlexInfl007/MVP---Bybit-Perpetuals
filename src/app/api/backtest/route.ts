@@ -31,12 +31,12 @@ export async function GET(request: NextRequest) {
         headers: { "Cache-Control": "private, max-age=30", "X-Validation-Cache": "hit" },
       });
     }
-    const history = await fetchHistoricalCandles({ symbol, interval, purpose: "backtest", requested });
+    const history = await fetchHistoricalCandles({ symbol, interval, purpose: "backtest", requested, signal: request.signal });
     const candles = rawToCandles(history.candles.map((item) => [
       String(item.t), String(item.o), String(item.h), String(item.l), String(item.c), String(item.v), String(item.turnover || 0),
     ]), interval);
     if (candles.length < 500) throw new Error(`Insufficient history: ${candles.length} candles`);
-    const { result, funding } = await runFundedBacktest(symbol, interval, candles);
+    const { result, funding } = await runFundedBacktest(symbol, interval, candles, request.signal);
     const calculatedAt = Date.now();
     const peers = listCachedValidations(calculatedAt).map((item) => item.result);
     const decision = evaluateProfitability(result, calculatedAt, peers);
