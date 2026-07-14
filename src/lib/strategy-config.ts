@@ -94,6 +94,39 @@ export const STRATEGY = {
   maxGapRatio: 0.05,
 } as const;
 
+export const EXPLANATION_CONFIG = {
+  version: "2026-07-14-phase4-v1",
+  structure: {
+    pivotRadius: 3,
+    lookback: 300,
+    expansionAtrRatio: 1.35,
+    compressionAtrRatio: 0.7,
+    impulseEfficiency: 0.65,
+    consolidationEfficiency: 0.3,
+  },
+  liquidity: {
+    atrTolerance: 0.18,
+    minimumPriceTolerance: 0.00035,
+    volumeSpikeRatio: 2.2,
+    orderbookClusterRatio: 2.5,
+    compressionAtrWidth: 4,
+    minimumRelevance: 25,
+  },
+  regime: {
+    expansionAtrRatio: 1.25,
+    persistenceScorePerCandle: 3.5,
+  },
+  flow: {
+    imbalanceThreshold: 0.08,
+    absorptionVolumeRatio: 1.5,
+    absorptionMaximumBodyFraction: 0.3,
+    exhaustionVolumeRatio: 1.8,
+    exhaustionMinimumBodyFraction: 0.65,
+    divergencePricePercent: 0.3,
+    divergenceMaximumVolumeRatio: 0.8,
+  },
+} as const;
+
 export const VALIDATION_THRESHOLDS = {
   minimumValidationTrades: 15,
   minimumTestTrades: 15,

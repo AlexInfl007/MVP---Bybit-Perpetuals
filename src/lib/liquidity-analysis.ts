@@ -1,10 +1,11 @@
 import { atr, ema, type Candle, type Market } from "./market.ts";
+import { EXPLANATION_CONFIG } from "./strategy-config.ts";
 
 export type LiquidityKind =
   | "swing-high" | "swing-low" | "equal-highs" | "equal-lows"
   | "previous-day-high" | "previous-day-low" | "previous-week-high" | "previous-week-low"
   | "range-boundary" | "consolidation" | "volume-cluster" | "orderbook-cluster" | "liquidation-cluster";
-export type LevelStatus = "active" | "tested" | "weakened" | "invalidated" | "consumed";
+export type LevelStatus = "active" | "tested" | "weakened" | "swept" | "invalidated" | "consumed";
 
 export type LiquidityLevel = {
   id: string;
@@ -12,6 +13,10 @@ export type LiquidityLevel = {
   hypothesis: "estimated liquidity" | "probable liquidity cluster" | "liquidity hypothesis";
   kind: LiquidityKind;
   price: number;
+  zoneLow: number;
+  zoneHigh: number;
+  side: "above" | "below" | "at-price";
+  strength: number;
   timestamp: number;
   ageCandles: number;
   ageMs: number;
@@ -41,7 +46,7 @@ export function detectLiquidityLevels(
   if (candles.length < 20) return [];
   const current = candles.at(-1)!;
   const volatility = atr(candles).at(-1) || current.c * 0.002;
-  const tolerance = Math.max(volatility * 0.18, current.c * 0.00035);
+  const tolerance = Math.max(volatility * EXPLANATION_CONFIG.liquidity.atrTolerance, current.c * EXPLANATION_CONFIG.liquidity.minimumPriceTolerance);
   const seeds: Seed[] = [];
   const start = Math.max(3, candles.length - 3_000);
 
@@ -82,7 +87,7 @@ export function detectLiquidityLevels(
   const recent = candles.slice(-Math.min(200, candles.length));
   const averageVolume = recent.reduce((sum, item) => sum + item.v, 0) / recent.length;
   recent.forEach((item, offset) => {
-    if (item.v > averageVolume * 2.2) seeds.push({
+    if (item.v > averageVolume * EXPLANATION_CONFIG.liquidity.volumeSpikeRatio) seeds.push({
       kind: "volume-cluster", price: (item.h + item.l + item.c) / 3,
       index: candles.length - recent.length + offset,
       reasons: [`Volume spike ${(item.v / averageVolume).toFixed(1)}× above local mean`],
@@ -98,7 +103,7 @@ export function detectLiquidityLevels(
     const high = Math.max(...block.map((item) => item.h));
     const low = Math.min(...block.map((item) => item.l));
     const blockAtr = atr(block).at(-1) || 0;
-    if (high - low <= blockAtr * 4) seeds.push({
+    if (high - low <= blockAtr * EXPLANATION_CONFIG.liquidity.compressionAtrWidth) seeds.push({
       kind: "consolidation", price: (high + low) / 2, index: index - 1,
       reasons: ["Twenty-candle compression area", `Range ${(high / low - 1) * 100 < 1 ? "below 1%" : "contained relative to ATR"}`],
     });
@@ -107,7 +112,7 @@ export function detectLiquidityLevels(
   if (market) {
     const sides = [...market.orderbook.b, ...market.orderbook.a].map(([price, size]) => [Number(price), Number(size)] as const).filter((row) => row.every(Number.isFinite));
     const mean = sides.reduce((sum, row) => sum + row[1], 0) / Math.max(1, sides.length);
-    for (const [price, size] of sides.filter((row) => row[1] > mean * 2.5).slice(0, 6)) seeds.push({
+    for (const [price, size] of sides.filter((row) => row[1] > mean * EXPLANATION_CONFIG.liquidity.orderbookClusterRatio).slice(0, 6)) seeds.push({
       kind: "orderbook-cluster", price, index: candles.length - 1,
       reasons: [`Visible order-book size ${(size / mean).toFixed(1)}× above snapshot mean`, "Ephemeral public order-book evidence"],
     });
@@ -119,28 +124,40 @@ export function detectLiquidityLevels(
     });
   }
 
-  return seeds.map((seed): LiquidityLevel => {
+  const uniqueSeeds = seeds.filter((seed, index, all) => !all.slice(0, index).some((prior) =>
+    prior.kind === seed.kind && Math.abs(prior.index - seed.index) <= 1 && near(prior.price, seed.price, tolerance * 0.5),
+  ));
+  const highKinds: LiquidityKind[] = ["swing-high", "equal-highs", "previous-day-high", "previous-week-high"];
+  const lowKinds: LiquidityKind[] = ["swing-low", "equal-lows", "previous-day-low", "previous-week-low"];
+
+  return uniqueSeeds.map((seed): LiquidityLevel => {
     const after = candles.slice(seed.index + 1);
     const touchTimestamps = after.filter((item) => item.l <= seed.price + tolerance && item.h >= seed.price - tolerance).map((item) => item.t);
     const touches = touchTimestamps.length;
-    const isHigh = /high|upper/.test(seed.kind);
+    const isHigh = highKinds.includes(seed.kind) || (!lowKinds.includes(seed.kind) && seed.price >= current.c);
     const sweepTimestamps = after.filter((item) => isHigh
       ? item.h > seed.price + tolerance && item.c < seed.price
       : item.l < seed.price - tolerance && item.c > seed.price).map((item) => item.t);
     const sweeps = sweepTimestamps.length;
     const invalidatingCandles = after.filter((item) => isHigh ? item.c > seed.price + tolerance * 2 : item.c < seed.price - tolerance * 2);
     const invalidating = invalidatingCandles.length;
-    const status: LevelStatus = invalidating >= 3 ? "consumed" : invalidating > 0 ? "invalidated" : touches >= 4 ? "weakened" : touches > 0 ? "tested" : "active";
+    const status: LevelStatus = invalidating >= 3 ? "consumed" : invalidating > 0 ? "invalidated" : sweeps > 0 ? "swept" : touches >= 4 ? "weakened" : touches > 0 ? "tested" : "active";
     const ageCandles = candles.length - 1 - seed.index;
     const distancePercent = Math.abs(seed.price / current.c - 1) * 100;
     const recency = Math.max(0, 45 - Math.log10(ageCandles + 1) * 18);
     const relevance = Math.round(Math.max(0, Math.min(100,
-      recency + Math.min(25, (seed.confirmations || 1) * 7) + Math.min(15, sweeps * 5) + (status === "active" ? 12 : status === "tested" ? 6 : -15),
+      recency + Math.min(25, (seed.confirmations || 1) * 7) + Math.min(15, sweeps * 5) +
+      (status === "active" ? 12 : status === "swept" ? 10 : status === "tested" ? 6 : status === "weakened" ? 0 : -15),
+    )));
+    const strength = Math.round(Math.max(0, Math.min(100,
+      25 + Math.min(25, (seed.confirmations || 1) * 8) + Math.min(20, touches * 4) + Math.min(15, sweeps * 5) + Math.max(0, 15 - ageCandles / 20) - (invalidating * 20),
     )));
     return {
       id: `${sourceTimeframe}:${seed.kind}:${candles[seed.index]?.t || current.t}:${seed.price.toFixed(8)}`,
       label: seed.kind.replaceAll("-", " "), hypothesis: seed.kind === "orderbook-cluster" ? "probable liquidity cluster" : "estimated liquidity",
-      kind: seed.kind, price: seed.price, timestamp: candles[seed.index]?.t || current.t,
+      kind: seed.kind, price: seed.price, zoneLow: seed.price - tolerance, zoneHigh: seed.price + tolerance,
+      side: seed.price > current.c + tolerance ? "above" : seed.price < current.c - tolerance ? "below" : "at-price",
+      strength, timestamp: candles[seed.index]?.t || current.t,
       ageCandles, ageMs: current.t - (candles[seed.index]?.t || current.t), sourceTimeframe,
       confirmations: seed.confirmations || 1, touches, sweeps, touchTimestamps, sweepTimestamps,
       invalidatedAt: invalidatingCandles[0]?.t || null, distancePercent, relevance, status,
@@ -148,11 +165,11 @@ export function detectLiquidityLevels(
         ...seed.reasons,
         ...(market && Math.abs(Number(market.ticker.fundingRate || 0)) >= 0.0001 ? [`Funding ${(Number(market.ticker.fundingRate) * 100).toFixed(3)}% adds positioning context`] : []),
         ...(market && market.oi.length > 1 ? [`Open interest tracked at ${market.oi[0].openInterest}`] : []),
-        `${distancePercent.toFixed(2)}% from current price`, `${touches} touches · ${sweeps} sweeps`,
+        `${distancePercent.toFixed(2)}% from current price`, `${touches} touches · ${sweeps} sweeps`, `strength ${strength}/100`,
         ...(sweeps ? ["Price closed back through the level after sweep; reaction confirmed"] : []),
       ],
     };
-  }).filter((level) => level.relevance >= 25)
+  }).filter((level) => level.relevance >= EXPLANATION_CONFIG.liquidity.minimumRelevance)
     .sort((a, b) => b.relevance - a.relevance || a.distancePercent - b.distancePercent)
     .slice(0, maximum);
 }

@@ -2,6 +2,8 @@
 
 ## Current validation safety model (2026-07-14)
 
+- Phase 4 explanation engine `2026-07-14-phase4-v1` emits causal pivot confirmation, historical BOS/CHoCH/failed-break events, regime transitions and evidence, and liquidity zones with side/strength plus `active/tested/weakened/swept/invalidated/consumed` lifecycle states.
+- Trade flow, order book, OI, funding, absorption/exhaustion and price-volume divergence are presented as bounded observations. Order-book persistence, participant intent and spoofing are never inferred from a single snapshot; regime/pressure confidence is not a probability.
 - Phase 2 makes the data boundary fail closed: REST/WebSocket rows are validated per source and symbol, critical history must be aligned, fresh and continuous, and superseded requests cancel through remote pagination and cache writes.
 - REST and WebSocket state is selected per-source by timestamp and keeps the full 500-candle live analysis window. Historical endpoints expose explicit completeness/gap/duplicate/invalid/open-candle quality evidence.
 - Live and backtest share candidate and executable-plan code. Quotes beyond the original invalidation or more than `0.5R` from the planned entry are rejected; confirmed stops are not rewritten.

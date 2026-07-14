@@ -62,7 +62,7 @@ export function buildCandleDecisionSnapshot(
   const interpretation = [
     `${candle.c >= candle.o ? "Bullish" : "Bearish"} closed candle with ${relativeVolume.toFixed(2)}x relative volume`,
     `ATR ${currentAtr.toFixed(4)} (${(currentAtr / candle.c * 100).toFixed(2)}% of close); regime ${regime}`,
-    latestStructure ? `${latestStructure.type.replaceAll("_", " ")}: ${latestStructure.explanation}` : "No confirmed recent structural event using data available by this close",
+    latestStructure ? `${latestStructure.type.replaceAll("_", " ")}: ${latestStructure.explanation}; confirmed at ${latestStructure.confirmedAt}` : "No confirmed recent structural event using data available by this close",
     nearestLiquidity[0] ? `Nearest ${nearestLiquidity[0].hypothesis}: ${nearestLiquidity[0].label} at ${nearestLiquidity[0].price}` : "No relevant liquidity hypothesis in the bounded historical window",
     external.liquidations.status === "available" ? `Liquidation context: ${external.liquidations.explanation}` : "No aligned liquidation event in the bounded historical snapshot",
     strategy ? `${strategy.setup} ${strategy.accepted ? "passed" : "failed"} its closed-candle gates` : "No valid setup; the search is not extended backward to force a formation",

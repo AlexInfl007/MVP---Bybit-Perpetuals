@@ -57,8 +57,8 @@ export function MultiTimeframePanel({ symbol, interval, onLevels, onAnalysis }: 
                 {summary.levels.slice(0, 3).map((level) => (
                   <li key={level.id} title={level.reasons.join(" · ")}>
                     <span>{level.label} · {level.status}</span>
-                    <b>{level.price.toLocaleString("en-US", { maximumFractionDigits: 4 })}</b>
-                    <em>{level.sourceTimeframe}m · {level.relevance}/100 · {level.touches} touches · {level.sweeps} sweeps · age {level.ageCandles} candles</em>
+                    <b>{displayPrice(level.price)}</b>
+                    <em>{level.sourceTimeframe}m · strength {level.strength}/100 · relevance {level.relevance}/100 · {level.side} · zone {displayPrice(level.zoneLow)}–{displayPrice(level.zoneHigh)} · {level.touches} touches · {level.sweeps} sweeps · age {level.ageCandles} candles</em>
                   </li>
                 ))}
               </ul>
@@ -69,4 +69,8 @@ export function MultiTimeframePanel({ symbol, interval, onLevels, onAnalysis }: 
       {analysis && <p className="mtf-reasons">{analysis.reasons.join(" · ")}</p>}
     </section>
   );
+}
+
+function displayPrice(value: number) {
+  return value.toLocaleString("en-US", { maximumFractionDigits: 4 });
 }

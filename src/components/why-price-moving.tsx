@@ -18,6 +18,8 @@ export function WhyPriceMoving({ explanation }: { explanation: MarketExplanation
       </div>
       <div className="why-state">
         <State label="REGIME" value={explanation.regime} />
+        <State label="REGIME AGE" value={`${explanation.regimeAnalysis.durationCandles} candles`} />
+        <State label="REGIME STRENGTH*" value={`${explanation.regimeAnalysis.confidence.toFixed(0)}/100`} />
         <State label="IMPULSE" value={explanation.shortTermImpulse} />
         <State label="HIGHER TF" value={explanation.higherTimeframeTrend} />
         <State label="VOLATILITY" value={explanation.volatilityState} />
@@ -45,12 +47,14 @@ export function WhyPriceMoving({ explanation }: { explanation: MarketExplanation
       </div>
       <div className="why-notes">
         <p><b>Liquidity state:</b> {explanation.states.liquidity.summary}</p>
+        <p><b>Regime transition:</b> {explanation.regimeAnalysis.previous ? `${explanation.regimeAnalysis.previous} → ${explanation.regimeAnalysis.current}` : explanation.regimeAnalysis.current} at {new Date(explanation.regimeAnalysis.transitionedAt).toLocaleString("ru-RU")}. {explanation.regimeAnalysis.evidence.slice(0, 3).join(" · ")}</p>
         <p><b>OI:</b> {explanation.oiInterpretation}</p>
         <p><b>Funding:</b> {explanation.fundingInterpretation}</p>
         <p><b>Order flow:</b> {explanation.orderFlowInterpretation}</p>
+        <p><b>Flow observations:</b> {explanation.flowObservations.map((item) => `${item.type}: ${item.summary}`).join(" · ") || "No bounded observation available"}</p>
         <p><b>Scenario invalidation:</b> {explanation.scenarioInvalidation ? `${formatPrice(explanation.scenarioInvalidation.price)} · ${explanation.scenarioInvalidation.reason}` : "No directional invalidation reference is strong enough yet"}</p>
         <p><b>Contradictions:</b> {explanation.contradictions.join(" · ") || "No material contradiction detected"}</p>
-        <p>* Confidence measures evidence agreement and data quality; it is not a calibrated probability of price direction.</p>
+        <p>* Confidence measures evidence agreement and data quality; it is not a calibrated probability of price direction. Engine {explanation.explanationVersion}.</p>
       </div>
     </section>
   );

@@ -271,7 +271,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       lineWidth: level.relevance > 70 ? 2 : 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: true,
-      title: `${level.hypothesis} · ${level.sourceTimeframe}m · ${level.status}`,
+      title: `${level.hypothesis} · ${level.sourceTimeframe}m · ${level.status} · strength ${level.strength}/100`,
     })));
     if (layers.signals && analysis?.candidate) {
       const signalLines = [
@@ -393,7 +393,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
             ))}
           </div>
           <p>Structure: {inspected.structureEvents.slice(-3).map((event) => `${event.type} @ ${formatPrice(event.price)}`).join(" · ") || "no confirmed event"}</p>
-          <p>Nearest estimated liquidity: {inspected.nearestLiquidity.slice(0, 2).map((level) => `${level.label} ${formatPrice(level.price)} (${level.status})`).join(" · ") || "unavailable"}</p>
+          <p>Nearest estimated liquidity: {inspected.nearestLiquidity.slice(0, 2).map((level) => `${level.label} ${formatPrice(level.price)} (${level.status}, strength ${level.strength}/100)`).join(" · ") || "unavailable"}</p>
           <p>Signals at this moment: {inspectedSignals.length ? inspectedSignals.map((signal) => `${signal.signal} ${signal.status}`).join(" · ") : "none active or unresolved at this candle"}</p>
           <div className="inspector-gates">
             {inspected.strategyConditions.map((gate) => (

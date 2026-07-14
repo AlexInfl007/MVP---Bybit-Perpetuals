@@ -20,6 +20,7 @@ import { finalizeScannerRows, summarizeScannerDiagnostics } from "../src/lib/sca
 import { parseBybitStreamMessage } from "../src/lib/bybit-stream.ts";
 import { mergeMarketSnapshots } from "../src/lib/market-state.ts";
 import { validateHistoryCacheEntry } from "../src/lib/history-cache.ts";
+import { analyzeMarketRegime } from "../src/lib/market-regime.ts";
 import type { Market } from "../src/lib/market.ts";
 
 const step = 900_000;
@@ -162,7 +163,38 @@ test("market explanation exposes explicit state fields and scenario invalidation
   assert.equal(explanation.states.openInterest.state, "opening");
   assert.equal(explanation.states.funding.state, "crowded-longs");
   assert.equal(explanation.states.orderFlow.state, "aggressive-buying");
+  assert.ok(explanation.regimeAnalysis.durationCandles > 0);
+  assert.ok(explanation.regimeAnalysis.evidence.some((item) => item.includes("not a probability")));
   assert.ok(explanation.scenarioInvalidation === null || explanation.scenarioInvalidation.type === "invalidation");
+});
+
+test("market structure records historical breaks causally and distinguishes CHoCH", () => {
+  const candles = Array.from({ length: 80 }, (_, index): Candle => ({ t: index * step, o: 100, h: 100.5, l: 99.5, c: 100, v: 100 }));
+  candles[5] = { ...candles[5], h: 103 };
+  candles[10] = { ...candles[10], h: 105 };
+  candles[15] = { ...candles[15], o: 104, h: 106.2, l: 103.8, c: 106 };
+  candles[25] = { ...candles[25], o: 99.5, h: 100, l: 98, c: 99 };
+  candles[30] = { ...candles[30], o: 99, h: 99.2, l: 96.8, c: 97 };
+  const events = detectMarketStructure(candles);
+  const bullishBreak = events.find((event) => event.type === "BREAK_OF_STRUCTURE" && event.direction === "bullish" && event.timestamp === candles[15].t);
+  const bearishChange = events.find((event) => event.type === "CHANGE_OF_CHARACTER" && event.direction === "bearish" && event.timestamp === candles[30].t);
+  assert.ok(bullishBreak);
+  assert.ok(bearishChange);
+  assert.equal(bullishBreak.confirmedAt, bullishBreak.timestamp);
+  const pivot = events.find((event) => event.timestamp === candles[10].t && event.type === "HIGHER_HIGH");
+  assert.equal(pivot?.confirmedAt, candles[13].t);
+});
+
+test("regime analysis exposes transition, duration and non-probabilistic evidence", () => {
+  const candles = [...downCandles(90), ...baseCandles(90).map((candle, index) => ({ ...candle, t: (90 + index) * step, o: 100 + index * 0.12, h: 100.2 + index * 0.12, l: 99.9 + index * 0.12, c: 100.1 + index * 0.12 }))];
+  const analysis = analyzeMarketRegime(candles);
+  assert.ok(analysis);
+  assert.equal(analysis.current, "TREND_UP");
+  assert.ok(analysis.durationCandles > 1);
+  assert.ok(analysis.transitions.length > 0);
+  assert.ok(analysis.transitionedAt <= candles.at(-1)!.t);
+  assert.ok(analysis.confidence >= 0 && analysis.confidence <= 100);
+  assert.match(analysis.evidence.at(-1) || "", /not a probability/);
 });
 
 test("market explanation deduplicates identical target references", () => {
@@ -321,9 +353,33 @@ test("liquidity hypotheses expose provenance, age, interaction state and reasons
   const level = levels[0];
   assert.equal(level.sourceTimeframe, "15");
   assert.ok(level.timestamp >= 0 && level.ageCandles >= 0 && level.ageMs >= 0);
-  assert.ok(["active", "tested", "weakened", "invalidated", "consumed"].includes(level.status));
+  assert.ok(["active", "tested", "weakened", "swept", "invalidated", "consumed"].includes(level.status));
+  assert.ok(level.zoneLow < level.price && level.zoneHigh > level.price);
+  assert.ok(level.strength >= 0 && level.strength <= 100);
+  assert.ok(["above", "below", "at-price"].includes(level.side));
   assert.ok(level.reasons.length >= 2);
   assert.match(level.hypothesis, /liquidity/);
+});
+
+test("liquidity lifecycle distinguishes a sweep that closes back through the zone", () => {
+  const candles = baseCandles(120);
+  candles[60] = { ...candles[60], o: 103, h: 110, l: 102.8, c: 103.2, v: 300 };
+  candles[70] = { ...candles[70], o: 104, h: 110.8, l: 103.8, c: 104.2, v: 400 };
+  const levels = detectLiquidityLevels(candles, "15", null, 40);
+  const swept = levels.find((level) => level.kind === "swing-high" && level.timestamp === candles[60].t);
+  assert.ok(swept);
+  assert.equal(swept.status, "swept");
+  assert.equal(swept.sweeps, 1);
+  assert.equal(swept.sweepTimestamps[0], candles[70].t);
+});
+
+test("market explanation surfaces cautious absorption and snapshot limitations", () => {
+  const candles = baseCandles(120);
+  candles[candles.length - 1] = { ...candles.at(-1)!, o: 106, h: 107, l: 105, c: 106.1, v: 500 };
+  const explanation = explainMarket({ candles, market: testMarket(candles), levels: [] });
+  assert.ok(explanation);
+  assert.ok(explanation.flowObservations.some((item) => item.type === "possible-absorption"));
+  assert.ok(explanation.flowObservations.some((item) => item.type === "book-imbalance" && item.evidence.some((line) => line.includes("spoofing"))));
 });
 
 test("multi-timeframe analysis returns honest no valid setup instead of unbounded search", () => {

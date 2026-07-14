@@ -1,5 +1,26 @@
 # Technical audit and implementation report
 
+## Phase 4 pre-fix audit — 2026-07-14
+
+- Market structure labelled HH/HL/LH/LL across the historical window, but BOS, CHoCH and failed breakouts were evaluated almost exclusively against the latest candle. Earlier confirmed breaks were therefore absent from the explanation timeline.
+- Pivot timestamps did not expose when the three-candle confirmation became available. The labels were valid for the completed window, but their causal availability was not explicit to downstream consumers.
+- Liquidity hypotheses exposed provenance, age, interactions and relevance, but lacked the MASTER SPEC `swept` lifecycle state, an explicit price zone, side and normalized strength. Repeated seeds could also represent the same local hypothesis more than once.
+- Regime output was a single strategy enum. It did not explain the previous regime, transition timestamp, duration, directional/volatility state, confidence index or the evidence behind the classification.
+- Volume/OI/funding/order-flow interpretations were cautious, but the explanation contract did not surface possible absorption/exhaustion as distinct observational states. Order-book wall persistence cannot be inferred from the available single snapshot and must remain explicitly unclaimed.
+- Phase 4 changes are restricted to market structure, liquidity, regime and explanation engines plus their presentation/tests. No new scanner strategies, profitability rules, risk engine, paper trading or later-phase work is included.
+
+### Phase 4 outcome
+
+- `detectMarketStructure` now walks the completed window causally. Confirmed pivots carry both the event timestamp and `confirmedAt`; historical BOS, CHoCH and first failed-break reactions are emitted when the confirming close actually becomes available rather than only for the latest candle.
+- Liquidity hypotheses now expose a tolerance-derived zone, side, normalized strength, lifecycle state and deduplicated provenance. `swept` is distinct from `tested`, `invalidated` and `consumed`, and confirmed sweep reactions retain relevance without being presented as proof that resting orders exist.
+- A dedicated regime engine reports current/previous regime, transition timestamp, duration, direction, volatility state, evidence-strength index and recent transitions. Its confidence is explicitly an explainability index, not a calibrated probability.
+- Market explanation now exposes versioned parameters (`2026-07-14-phase4-v1`), regime transition evidence and typed trade/book imbalance, possible absorption, possible exhaustion and price-volume divergence observations. Snapshot walls explicitly state that persistence and spoofing cannot be inferred.
+- The UI displays regime age/strength/evidence, flow observations, liquidity strength/side/zones and strength-aware chart/inspector labels. The React review found no hook, key, accessibility or TypeScript violations in the edited components.
+- Deterministic coverage increased from 45 to 49 tests. New fixtures prove historical BOS→CHoCH sequencing, pivot confirmation timing, regime transitions, swept lifecycle/zone/strength and cautious absorption/order-book semantics.
+- `npm run check` passed ESLint, TypeScript, all 49 tests and the production build. A real BTCUSDT 15m snapshot produced 499 closed candles, `TREND_UP` after `RANGE` for 33 candles, 40 recent structure events (3 BOS, 6 CHoCH), 24 liquidity hypotheses (8 swept), seven target/invalidation references and 100/100 source data quality.
+- The local home page returned HTTP 200 with rendered HTML. Full visual browser automation remains environment-blocked because the in-app browser runtime cannot initialize (`Cannot redefine property: process`); no visual sign-off is claimed.
+- Remaining phase-4 data limitation: the public order book is a current snapshot, while OI/funding/trade/liquidation history in the live view is bounded. Wall appearance/disappearance, historical spoofing and complete per-candle derivatives context are therefore not claimed.
+
 ## Phase 2 pre-fix audit — 2026-07-14
 
 - UI cancellation stopped the local fetch but did not propagate an `AbortSignal` through Next route handlers to Bybit REST, historical pagination, funding or mark-price requests. Superseded work could therefore continue consuming rate limit and overwrite caches.

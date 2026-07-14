@@ -1,6 +1,8 @@
-import { atr, classifyRegime, detectCandidate, type Candle, type Market, type MarketRegime } from "./market.ts";
+import { atr, detectCandidate, type Candle, type Market, type MarketRegime } from "./market.ts";
 import type { LiquidityLevel } from "./liquidity-analysis.ts";
+import { analyzeMarketRegime, type RegimeAnalysis } from "./market-regime.ts";
 import type { MultiTimeframeAnalysis } from "./multi-timeframe.ts";
+import { EXPLANATION_CONFIG } from "./strategy-config.ts";
 
 export type StructureEventType =
   | "HIGHER_HIGH" | "HIGHER_LOW" | "LOWER_HIGH" | "LOWER_LOW"
@@ -12,6 +14,7 @@ export type StructureEvent = {
   type: StructureEventType;
   direction: "bullish" | "bearish" | "neutral";
   timestamp: number;
+  confirmedAt: number;
   price: number;
   referenceTimestamp?: number;
   referencePrice?: number;
@@ -74,11 +77,21 @@ export type ExplanationState = {
   };
 };
 
+export type FlowObservation = {
+  type: "trade-imbalance" | "book-imbalance" | "possible-absorption" | "possible-exhaustion" | "price-volume-divergence";
+  direction: "bullish" | "bearish" | "neutral";
+  timestamp: number;
+  summary: string;
+  evidence: string[];
+};
+
 export type MarketExplanation = {
+  explanationVersion: string;
   generatedAt: number;
   closedThrough: number;
   timeframe: string;
   regime: MarketRegime;
+  regimeAnalysis: RegimeAnalysis;
   shortTermImpulse: "up" | "down" | "flat";
   higherTimeframeTrend: "bullish" | "bearish" | "mixed" | "unavailable";
   volatilityState: "compressed" | "normal" | "expanding" | "anomalous";
@@ -92,6 +105,7 @@ export type MarketExplanation = {
   pressure: { bullish: number; bearish: number; neutral: number; dataQuality: number; confidence: number };
   contradictions: string[];
   states: ExplanationState;
+  flowObservations: FlowObservation[];
   scenarioInvalidation: PriceTarget | null;
   targets: PriceTarget[];
   scoreComponents: ExplanationScoreComponent[];
@@ -100,14 +114,15 @@ export type MarketExplanation = {
 
 type Pivot = { index: number; timestamp: number; price: number; side: "high" | "low" };
 
-export function detectMarketStructure(candles: Candle[], lookback = 300): StructureEvent[] {
+export function detectMarketStructure(candles: Candle[], lookback = EXPLANATION_CONFIG.structure.lookback): StructureEvent[] {
   if (candles.length < 12) return [];
-  const start = Math.max(3, candles.length - lookback);
+  const radius = EXPLANATION_CONFIG.structure.pivotRadius;
+  const start = Math.max(radius, candles.length - lookback);
   const pivots: Pivot[] = [];
-  for (let index = start; index < candles.length - 3; index += 1) {
+  for (let index = start; index < candles.length - radius; index += 1) {
     const current = candles[index];
-    const left = candles.slice(index - 3, index);
-    const right = candles.slice(index + 1, index + 4);
+    const left = candles.slice(index - radius, index);
+    const right = candles.slice(index + 1, index + radius + 1);
     if (left.every((item) => current.h > item.h) && right.every((item) => current.h >= item.h))
       pivots.push({ index, timestamp: current.t, price: current.h, side: "high" });
     if (left.every((item) => current.l < item.l) && right.every((item) => current.l <= item.l))
@@ -129,6 +144,7 @@ export function detectMarketStructure(candles: Candle[], lookback = 300): Struct
         type,
         direction,
         timestamp: current.timestamp,
+        confirmedAt: candles[Math.min(candles.length - 1, current.index + radius)].t,
         price: current.price,
         referenceTimestamp: previous.timestamp,
         referencePrice: previous.price,
@@ -136,8 +152,6 @@ export function detectMarketStructure(candles: Candle[], lookback = 300): Struct
       });
     }
   }
-  const latestHigh = pivots.filter((pivot) => pivot.side === "high").at(-1);
-  const latestLow = pivots.filter((pivot) => pivot.side === "low").at(-1);
   const latest = candles.at(-1)!;
   const recentDirectional = events
     .filter((event) => ["HIGHER_HIGH", "HIGHER_LOW", "LOWER_HIGH", "LOWER_LOW"].includes(event.type))
@@ -148,78 +162,84 @@ export function detectMarketStructure(candles: Candle[], lookback = 300): Struct
     : recentDirectional.filter((event) => event.direction === "bearish").length >= 3
       ? "bearish"
       : "neutral";
-  if (latestHigh && latest.t > latestHigh.timestamp && latest.c > latestHigh.price)
-    events.push({
-      id: `BOS:UP:${latest.t}`,
-      type: priorBias === "bearish" ? "CHANGE_OF_CHARACTER" : "BREAK_OF_STRUCTURE",
-      direction: "bullish",
-      timestamp: latest.t,
-      price: latest.c,
-      referenceTimestamp: latestHigh.timestamp,
-      referencePrice: latestHigh.price,
-      explanation: `${priorBias === "bearish" ? "Bullish change of character: " : ""}closed above confirmed swing high ${latestHigh.price}`,
-    });
-  if (latestLow && latest.t > latestLow.timestamp && latest.c < latestLow.price)
-    events.push({
-      id: `BOS:DOWN:${latest.t}`,
-      type: priorBias === "bullish" ? "CHANGE_OF_CHARACTER" : "BREAK_OF_STRUCTURE",
-      direction: "bearish",
-      timestamp: latest.t,
-      price: latest.c,
-      referenceTimestamp: latestLow.timestamp,
-      referencePrice: latestLow.price,
-      explanation: `${priorBias === "bullish" ? "Bearish change of character: " : ""}closed below confirmed swing low ${latestLow.price}`,
-    });
-  if (latestHigh && latest.h > latestHigh.price && latest.c < latestHigh.price)
-    events.push({
-      id: `FAILED:HIGH:${latest.t}`,
-      type: "FAILED_BREAKOUT",
-      direction: "bearish",
-      timestamp: latest.t,
-      price: latestHigh.price,
-      referenceTimestamp: latestHigh.timestamp,
-      referencePrice: latestHigh.price,
-      explanation: "Traded above a confirmed high but closed back below it",
-    });
-  if (latestLow && latest.l < latestLow.price && latest.c > latestLow.price)
-    events.push({
-      id: `FAILED:LOW:${latest.t}`,
-      type: "FAILED_BREAKOUT",
-      direction: "bullish",
-      timestamp: latest.t,
-      price: latestLow.price,
-      referenceTimestamp: latestLow.timestamp,
-      referencePrice: latestLow.price,
-      explanation: "Traded below a confirmed low but closed back above it",
-    });
+  let activeHigh: Pivot | null = null;
+  let activeLow: Pivot | null = null;
+  let breakBias: "bullish" | "bearish" | "neutral" = "neutral";
+  const broken = new Set<string>();
+  const failed = new Set<string>();
+  for (let index = start; index < candles.length; index += 1) {
+    for (const pivot of pivots.filter((item) => item.index + radius === index)) {
+      if (pivot.side === "high") activeHigh = pivot;
+      else activeLow = pivot;
+    }
+    const candle = candles[index];
+    if (activeHigh && index > activeHigh.index + radius) {
+      const key = `high:${activeHigh.timestamp}`;
+      if (!broken.has(key) && candle.c > activeHigh.price) {
+        const change = breakBias === "bearish";
+        events.push({
+          id: `${change ? "CHOCH" : "BOS"}:UP:${candle.t}:${activeHigh.timestamp}`,
+          type: change ? "CHANGE_OF_CHARACTER" : "BREAK_OF_STRUCTURE",
+          direction: "bullish", timestamp: candle.t, confirmedAt: candle.t, price: candle.c,
+          referenceTimestamp: activeHigh.timestamp, referencePrice: activeHigh.price,
+          explanation: `${change ? "Bullish change of character" : "Bullish break of structure"}: closed above confirmed swing high ${activeHigh.price}`,
+        });
+        broken.add(key);
+        breakBias = "bullish";
+      } else if (!broken.has(key) && !failed.has(key) && candle.h > activeHigh.price && candle.c <= activeHigh.price) {
+        events.push({ id: `FAILED:HIGH:${candle.t}:${activeHigh.timestamp}`, type: "FAILED_BREAKOUT", direction: "bearish", timestamp: candle.t, confirmedAt: candle.t, price: activeHigh.price, referenceTimestamp: activeHigh.timestamp, referencePrice: activeHigh.price, explanation: "Traded above a confirmed swing high but closed back below it" });
+        failed.add(key);
+      }
+    }
+    if (activeLow && index > activeLow.index + radius) {
+      const key = `low:${activeLow.timestamp}`;
+      if (!broken.has(key) && candle.c < activeLow.price) {
+        const change = breakBias === "bullish";
+        events.push({
+          id: `${change ? "CHOCH" : "BOS"}:DOWN:${candle.t}:${activeLow.timestamp}`,
+          type: change ? "CHANGE_OF_CHARACTER" : "BREAK_OF_STRUCTURE",
+          direction: "bearish", timestamp: candle.t, confirmedAt: candle.t, price: candle.c,
+          referenceTimestamp: activeLow.timestamp, referencePrice: activeLow.price,
+          explanation: `${change ? "Bearish change of character" : "Bearish break of structure"}: closed below confirmed swing low ${activeLow.price}`,
+        });
+        broken.add(key);
+        breakBias = "bearish";
+      } else if (!broken.has(key) && !failed.has(key) && candle.l < activeLow.price && candle.c >= activeLow.price) {
+        events.push({ id: `FAILED:LOW:${candle.t}:${activeLow.timestamp}`, type: "FAILED_BREAKOUT", direction: "bullish", timestamp: candle.t, confirmedAt: candle.t, price: activeLow.price, referenceTimestamp: activeLow.timestamp, referencePrice: activeLow.price, explanation: "Traded below a confirmed swing low but closed back above it" });
+        failed.add(key);
+      }
+    }
+  }
   const volatility = atr(candles);
   const recentAtr = volatility.at(-1) || 0;
   const baselineWindow = volatility.slice(-50, -10);
   const baseline = baselineWindow.reduce((sum, value) => sum + value, 0) / Math.max(1, baselineWindow.length);
   const atrRatio = baseline > 0 ? recentAtr / baseline : 1;
-  if (atrRatio > 1.35) events.push({ id: `EXPANSION:${latest.t}`, type: "VOLATILITY_EXPANSION", direction: "neutral", timestamp: latest.t, price: latest.c, explanation: `ATR ${atrRatio.toFixed(2)}x its recent baseline` });
-  if (atrRatio < 0.7) events.push({ id: `COMPRESSION:${latest.t}`, type: "VOLATILITY_COMPRESSION", direction: "neutral", timestamp: latest.t, price: latest.c, explanation: `ATR ${atrRatio.toFixed(2)}x its recent baseline` });
+  if (atrRatio > EXPLANATION_CONFIG.structure.expansionAtrRatio) events.push({ id: `EXPANSION:${latest.t}`, type: "VOLATILITY_EXPANSION", direction: "neutral", timestamp: latest.t, confirmedAt: latest.t, price: latest.c, explanation: `ATR ${atrRatio.toFixed(2)}x its recent baseline` });
+  if (atrRatio < EXPLANATION_CONFIG.structure.compressionAtrRatio) events.push({ id: `COMPRESSION:${latest.t}`, type: "VOLATILITY_COMPRESSION", direction: "neutral", timestamp: latest.t, confirmedAt: latest.t, price: latest.c, explanation: `ATR ${atrRatio.toFixed(2)}x its recent baseline` });
   const movementWindow = candles.slice(-8);
   const netMove = latest.c - movementWindow[0].o;
   const path = movementWindow.reduce((sum, candle) => sum + Math.abs(candle.c - candle.o), 0);
   const efficiency = path > 0 ? Math.abs(netMove) / path : 0;
-  if (efficiency >= 0.65 && Math.abs(netMove) >= recentAtr * 1.5) {
+  if (efficiency >= EXPLANATION_CONFIG.structure.impulseEfficiency && Math.abs(netMove) >= recentAtr * 1.5) {
     events.push({
       id: `IMPULSE:${latest.t}`,
       type: "IMPULSE",
       direction: netMove > 0 ? "bullish" : "bearish",
       timestamp: latest.t,
+      confirmedAt: latest.t,
       price: latest.c,
       referenceTimestamp: movementWindow[0].t,
       referencePrice: movementWindow[0].o,
       explanation: `${netMove > 0 ? "Bullish" : "Bearish"} impulse with ${(efficiency * 100).toFixed(0)}% directional efficiency`,
     });
-  } else if (efficiency <= 0.3 && path <= recentAtr * 5) {
+  } else if (efficiency <= EXPLANATION_CONFIG.structure.consolidationEfficiency && path <= recentAtr * 5) {
     events.push({
       id: `CONSOLIDATION:${latest.t}`,
       type: "CONSOLIDATION",
       direction: "neutral",
       timestamp: latest.t,
+      confirmedAt: latest.t,
       price: latest.c,
       referenceTimestamp: movementWindow[0].t,
       referencePrice: movementWindow[0].o,
@@ -231,6 +251,7 @@ export function detectMarketStructure(candles: Candle[], lookback = 300): Struct
       type: "CORRECTION",
       direction: netMove > 0 ? "bullish" : "bearish",
       timestamp: latest.t,
+      confirmedAt: latest.t,
       price: latest.c,
       referenceTimestamp: movementWindow[0].t,
       referencePrice: movementWindow[0].o,
@@ -256,6 +277,7 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
   const prior = recent[0];
   const priceChange = (last.c / prior.o - 1) * 100;
   const structureEvents = detectMarketStructure(candles);
+  const regimeAnalysis = analyzeMarketRegime(candles)!;
   const candidate = detectCandidate(candles);
   const factors: ExplanationFactor[] = [];
   const latestStructure = structureEvents.filter((event) => event.direction !== "neutral").at(-1);
@@ -336,7 +358,47 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
   const bidSize = market.orderbook.b.reduce((sum, row) => sum + Number(row[1] || 0), 0);
   const askSize = market.orderbook.a.reduce((sum, row) => sum + Number(row[1] || 0), 0);
   const bookImbalance = (bidSize - askSize) / (bidSize + askSize || 1);
-  const flowDirection = tradeImbalance > 0.08 ? "bullish" : tradeImbalance < -0.08 ? "bearish" : "neutral";
+  const flowDirection = tradeImbalance > EXPLANATION_CONFIG.flow.imbalanceThreshold ? "bullish" : tradeImbalance < -EXPLANATION_CONFIG.flow.imbalanceThreshold ? "bearish" : "neutral";
+  const candleRange = Math.max(last.h - last.l, Number.EPSILON);
+  const bodyFraction = Math.abs(last.c - last.o) / candleRange;
+  const closeLocation = (last.c - last.l) / candleRange;
+  const flowObservations: FlowObservation[] = [
+    {
+      type: "trade-imbalance",
+      direction: flowDirection,
+      timestamp: market.trades.length ? Math.max(...market.trades.map((trade) => Number(trade.time))) : market.receivedAt,
+      summary: `Public executions show ${(tradeImbalance * 100).toFixed(1)}% signed imbalance`,
+      evidence: [`market buys ${buys.toFixed(3)}`, `market sells ${sells.toFixed(3)}`, "A bounded public-trade sample does not identify participant intent"],
+    },
+    {
+      type: "book-imbalance",
+      direction: bookImbalance > 0.1 ? "bullish" : bookImbalance < -0.1 ? "bearish" : "neutral",
+      timestamp: market.orderbook.ts || market.receivedAt,
+      summary: `Visible order-book snapshot imbalance ${(bookImbalance * 100).toFixed(1)}%`,
+      evidence: [`bid size ${bidSize.toFixed(3)}`, `ask size ${askSize.toFixed(3)}`, "Snapshot walls may be cancelled; persistence and spoofing cannot be inferred"],
+    },
+  ];
+  if (volumeRatio >= EXPLANATION_CONFIG.flow.absorptionVolumeRatio && bodyFraction <= EXPLANATION_CONFIG.flow.absorptionMaximumBodyFraction) flowObservations.push({
+    type: "possible-absorption",
+    direction: closeLocation >= 0.65 ? "bullish" : closeLocation <= 0.35 ? "bearish" : "neutral",
+    timestamp: last.t,
+    summary: "High relative volume produced a small candle body; possible absorption, not confirmed intent",
+    evidence: [`relative volume ${volumeRatio.toFixed(2)}x`, `body/range ${(bodyFraction * 100).toFixed(1)}%`, `close location ${(closeLocation * 100).toFixed(1)}%`],
+  });
+  if (volumeRatio >= EXPLANATION_CONFIG.flow.exhaustionVolumeRatio && bodyFraction >= EXPLANATION_CONFIG.flow.exhaustionMinimumBodyFraction && (last.h - Math.max(last.o, last.c) > candleRange * 0.2 || Math.min(last.o, last.c) - last.l > candleRange * 0.2)) flowObservations.push({
+    type: "possible-exhaustion",
+    direction: "neutral",
+    timestamp: last.t,
+    summary: "Large volume, directional body and rejection wick suggest possible exhaustion risk",
+    evidence: [`relative volume ${volumeRatio.toFixed(2)}x`, `body/range ${(bodyFraction * 100).toFixed(1)}%`, "Requires subsequent closed-candle confirmation"],
+  });
+  if (Math.abs(priceChange) >= EXPLANATION_CONFIG.flow.divergencePricePercent && volumeRatio < EXPLANATION_CONFIG.flow.divergenceMaximumVolumeRatio) flowObservations.push({
+    type: "price-volume-divergence",
+    direction: "neutral",
+    timestamp: last.t,
+    summary: "Price moved while the latest volume remained below its local mean",
+    evidence: [`price change ${priceChange.toFixed(2)}%`, `relative volume ${volumeRatio.toFixed(2)}x`],
+  });
   factors.push(factor({
     category: "order-flow",
     direction: flowDirection,
@@ -346,7 +408,7 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
     timeframe: "live",
     timestamp: market.receivedAt,
     explanation: `Recent executions are ${flowDirection}; visible book imbalance ${(bookImbalance * 100).toFixed(1)}%. Order-book walls may be cancelled and are supporting evidence only.`,
-    state: Math.abs(tradeImbalance) > 0.08 ? "active" : "weakening",
+    state: Math.abs(tradeImbalance) > EXPLANATION_CONFIG.flow.imbalanceThreshold ? "active" : "weakening",
     evidence: [`market buys ${buys.toFixed(3)}`, `market sells ${sells.toFixed(3)}`, `book imbalance ${(bookImbalance * 100).toFixed(1)}%`],
   }));
 
@@ -421,6 +483,20 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
       evidence: below[0].reasons,
     }));
   }
+  const latestSweep = levels.filter((level) => level.status === "swept" && level.sweepTimestamps.length)
+    .sort((a, b) => (b.sweepTimestamps.at(-1) || 0) - (a.sweepTimestamps.at(-1) || 0))[0];
+  if (latestSweep) factors.push(factor({
+    category: "liquidity",
+    direction: latestSweep.side === "above" ? "bearish" : latestSweep.side === "below" ? "bullish" : "neutral",
+    name: "Confirmed liquidity sweep reaction",
+    value: `${latestSweep.price.toFixed(2)} · ${latestSweep.strength}/100`,
+    weight: Math.min(14, 5 + latestSweep.strength / 12),
+    timeframe: latestSweep.sourceTimeframe,
+    timestamp: latestSweep.sweepTimestamps.at(-1)!,
+    explanation: `Price traded through the ${latestSweep.hypothesis} and closed back across it; this is a reaction, not proof of resting orders`,
+    state: "active",
+    evidence: latestSweep.reasons,
+  }));
 
   const bullishFactors = factors.filter((item) => item.direction === "bullish");
   const bearishFactors = factors.filter((item) => item.direction === "bearish");
@@ -486,7 +562,7 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
   const scoreComponents = [
     component("structure", latestStructure ? 75 : 35, 0.14, latestStructure?.explanation || "No recent confirmed structure event"),
     component("liquidity", activeLevels.length ? Math.min(90, 45 + activeLevels.length * 3) : 20, 0.10, `${activeLevels.length} active/tested hypotheses`),
-    component("regime", classifyRegime(candles) === "UNCERTAIN" ? 25 : 70, 0.10, classifyRegime(candles)),
+    component("regime", regimeAnalysis.confidence, 0.10, regimeAnalysis.evidence.join(" · ")),
     component("volume", clamp(volumeRatio * 50), 0.08, `${volumeRatio.toFixed(2)}x relative volume`),
     component("openInterest", oiPrior ? clamp(45 + Math.abs(oiChange) * 12) : 0, 0.08, oiPrior ? oiDirection : "OI unavailable"),
     component("funding", crowdedLong || crowdedShort ? 65 : 45, 0.05, `Funding ${(fundingNow * 100).toFixed(4)}%`),
@@ -505,7 +581,7 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
       : higherDirections.every((item) => item === "bearish")
         ? "bearish"
         : "mixed";
-  const regime = classifyRegime(candles);
+  const regime = regimeAnalysis.current;
   const states: ExplanationState = {
     liquidity: above[0] || below[0]
       ? upperTargets[0] && (!lowerTargets[0] || upperTargets[0].distancePercent < lowerTargets[0].distancePercent)
@@ -528,18 +604,20 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
         : { state: "neutral", summary: "Funding is not at an extreme positioning level", ratePercent: fundingNow * 100 },
     orderFlow: !market.trades.length
       ? { state: "unavailable", summary: "No aligned public trade sample is available", tradeImbalancePercent: null, bookImbalancePercent: null }
-      : tradeImbalance > 0.08
+      : tradeImbalance > EXPLANATION_CONFIG.flow.imbalanceThreshold
         ? { state: "aggressive-buying", summary: `Recent executions favour buyers; book imbalance ${(bookImbalance * 100).toFixed(1)}%`, tradeImbalancePercent: tradeImbalance * 100, bookImbalancePercent: bookImbalance * 100 }
-        : tradeImbalance < -0.08
+        : tradeImbalance < -EXPLANATION_CONFIG.flow.imbalanceThreshold
           ? { state: "aggressive-selling", summary: `Recent executions favour sellers; book imbalance ${(bookImbalance * 100).toFixed(1)}%`, tradeImbalancePercent: tradeImbalance * 100, bookImbalancePercent: bookImbalance * 100 }
           : { state: "balanced", summary: `Recent executions are balanced; book imbalance ${(bookImbalance * 100).toFixed(1)}%`, tradeImbalancePercent: tradeImbalance * 100, bookImbalancePercent: bookImbalance * 100 },
   };
 
   return {
+    explanationVersion: EXPLANATION_CONFIG.version,
     generatedAt: market.receivedAt,
     closedThrough: last.t,
     timeframe: market.interval,
     regime,
+    regimeAnalysis,
     shortTermImpulse: priceChange > 0.15 ? "up" : priceChange < -0.15 ? "down" : "flat",
     higherTimeframeTrend,
     volatilityState,
@@ -559,6 +637,7 @@ export function explainMarket({ candles, market, levels, mtf, validation }: {
     },
     contradictions,
     states,
+    flowObservations,
     scenarioInvalidation,
     targets,
     scoreComponents,
