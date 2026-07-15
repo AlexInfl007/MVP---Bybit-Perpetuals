@@ -12,6 +12,7 @@ import type { StrategyLifecycleDecision, StrategyLifecycleStatus } from "@/lib/s
 import type { JournalSyncState } from "@/lib/journal-client";
 import { deriveDataHealthRows, formatAge, getMarketSourceTimestamp, type CacheHealthSnapshot } from "@/lib/data-health";
 import type { ScannerCandidateRow, ScannerDiagnostics } from "@/lib/scanner-route";
+import { calculateHistoricalSignalStats, type HistoricalSignalOpportunity } from "@/lib/historical-signals";
 export type { SignalStatus } from "@/lib/signal-store";
 
 export type SignalRecord = {
@@ -135,31 +136,49 @@ export function ScannerView({ onOpen, locale = "en" }: { onOpen: () => void; loc
   );
 }
 
-type SignalFilter = "ALL" | "CONFIRMED" | "UNCONFIRMED";
+type SignalFilter = "ALL" | "CONFIRMED" | "UNCONFIRMED" | "HISTORICAL";
 type ConfirmedSignalRecord = SignalRecord & Required<Pick<SignalRecord, "historicalEvidence" | "riskDecision" | "paperTradeId" | "strategyLifecycleStatus">>;
 
 function confirmedSignal(record: SignalRecord): record is ConfirmedSignalRecord {
   return record.confirmationStatus === "CONFIRMED" || (!record.confirmationStatus && Boolean(record.historicalEvidence && record.riskDecision));
 }
 
-export function SignalsView({ records, locale = "en" }: { records: SignalRecord[]; locale?: "en" | "ru" }) {
+export function SignalsView({ records, historicalRecords, locale = "en" }: { records: SignalRecord[]; historicalRecords: HistoricalSignalOpportunity[]; locale?: "en" | "ru" }) {
   const [filter, setFilter] = useState<SignalFilter>("ALL");
   const ru = locale === "ru";
   const dateLocale = ru ? "ru-RU" : "en-US";
   const confirmed = records.filter(confirmedSignal);
   const unconfirmed = records.filter((record) => !confirmedSignal(record));
-  const visibleConfirmed = filter === "UNCONFIRMED" ? [] : confirmed;
-  const visibleUnconfirmed = filter === "CONFIRMED" ? [] : unconfirmed;
+  const visibleConfirmed = filter === "UNCONFIRMED" || filter === "HISTORICAL" ? [] : confirmed;
+  const visibleUnconfirmed = filter === "CONFIRMED" || filter === "HISTORICAL" ? [] : unconfirmed;
+  const visibleHistorical = filter === "ALL" || filter === "HISTORICAL" ? historicalRecords : [];
+  const outOfSampleRecords = historicalRecords.filter((record) => record.partition === "OUT_OF_SAMPLE");
+  const historicalStats = calculateHistoricalSignalStats(outOfSampleRecords);
   return (
     <section className="feature-view">
-      <div className="view-heading"><div><small>{ru ? "ЖУРНАЛ СИГНАЛОВ" : "SIGNAL JOURNAL"}</small><h2>{ru ? "История обнаруженных сценариев" : "Detected scenario history"}</h2><p>{ru ? "Кандидат сохраняется сразу после появления и остаётся в статистике, даже если не прошёл подтверждение." : "A candidate is saved as soon as it appears and remains available for statistics even when confirmation fails."}</p></div><span className="count-badge">{records.length} {ru ? "ЗАПИСЕЙ" : "RECORDS"}</span></div>
+      <div className="view-heading"><div><small>{ru ? "ЖУРНАЛ СИГНАЛОВ" : "SIGNAL JOURNAL"}</small><h2>{ru ? "История обнаруженных сценариев" : "Detected scenario history"}</h2><p>{ru ? "Live-кандидаты сохраняются сразу, а исторические сигналы оцениваются по неизменяемым входу, стопу, цели и фактическому исходу." : "Live candidates are saved immediately, while historical signals are evaluated against immutable entry, stop, target and realized outcome."}</p></div><span className="count-badge">{records.length + historicalRecords.length} {ru ? "ЗАПИСЕЙ" : "RECORDS"}</span></div>
       <div className="signal-filters" role="group" aria-label={ru ? "Фильтр сигналов" : "Signal filter"}>
-        {(["ALL", "CONFIRMED", "UNCONFIRMED"] as const).map((value) => <button type="button" className={filter === value ? "active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)} key={value}>{value === "ALL" ? (ru ? "ВСЕ" : "ALL") : value === "CONFIRMED" ? (ru ? "ПОДТВЕРЖДЁННЫЕ" : "CONFIRMED") : (ru ? "НЕПОДТВЕРЖДЁННЫЕ" : "UNCONFIRMED")} <b>{value === "ALL" ? records.length : value === "CONFIRMED" ? confirmed.length : unconfirmed.length}</b></button>)}
+        {(["ALL", "CONFIRMED", "UNCONFIRMED", "HISTORICAL"] as const).map((value) => <button type="button" className={filter === value ? "active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)} key={value}>{value === "ALL" ? (ru ? "ВСЕ" : "ALL") : value === "CONFIRMED" ? (ru ? "ПОДТВЕРЖДЁННЫЕ" : "CONFIRMED") : value === "UNCONFIRMED" ? (ru ? "НЕПОДТВЕРЖДЁННЫЕ" : "UNCONFIRMED") : (ru ? "НА ИСТОРИИ" : "HISTORICAL")} <b>{value === "ALL" ? records.length + historicalRecords.length : value === "CONFIRMED" ? confirmed.length : value === "UNCONFIRMED" ? unconfirmed.length : historicalRecords.length}</b></button>)}
       </div>
+      {historicalRecords.length ? <div className="stat-grid historical-signal-stats">
+        <div className="stat-card"><small>{ru ? "OOS-СИГНАЛОВ" : "OOS SIGNALS"}</small><b>{historicalStats.total}</b></div>
+        <div className="stat-card"><small>{ru ? "ПРИБЫЛЬНЫЕ" : "PROFITABLE"}</small><b className="green">{historicalStats.profitable}</b></div>
+        <div className="stat-card"><small>{ru ? "УБЫТОЧНЫЕ" : "UNPROFITABLE"}</small><b className="red">{historicalStats.unprofitable}</b></div>
+        <div className="stat-card"><small>{ru ? "ДОЛЯ ПРИБЫЛЬНЫХ" : "WIN RATE"}</small><b>{historicalStats.winRate.toFixed(1)}%</b></div>
+        <div className="stat-card"><small>{ru ? "ОЖИДАНИЕ" : "EXPECTANCY"}</small><b className={historicalStats.expectancyR > 0 ? "green" : "red"}>{historicalStats.expectancyR.toFixed(3)}R</b></div>
+        <div className="stat-card"><small>{ru ? "ЧИСТЫЙ РЕЗУЛЬТАТ" : "NET RESULT"}</small><b className={historicalStats.netR > 0 ? "green" : "red"}>{historicalStats.netR.toFixed(2)}R</b></div>
+        <div className="stat-card"><small>{ru ? "ПРОФИТ-ФАКТОР" : "PROFIT FACTOR"}</small><b>{Number.isFinite(historicalStats.profitFactor) ? historicalStats.profitFactor.toFixed(2) : "∞"}</b></div>
+        <div className="stat-card"><small>{ru ? "ВЫХОДЫ ПО ВРЕМЕНИ" : "TIME EXITS"}</small><b>{historicalStats.timeExits}</b></div>
+      </div> : null}
+      {historicalRecords.length ? <p className="method-note">{ru ? "Статистика рассчитана только по независимой OUT_OF_SAMPLE выборке. TRAIN и VALIDATION видны в журнале, но не улучшают итоговую оценку стратегии." : "Statistics use only the independent OUT_OF_SAMPLE partition. TRAIN and VALIDATION remain visible in the journal but do not improve the strategy score."}</p> : null}
       <div className="signal-cards unconfirmed-signals">{visibleUnconfirmed.map((record) => <article className="signal-card signal-unconfirmed" key={record.id}>
         <header><div><small>{ru ? "НАБЛЮДЕНИЕ" : "OBSERVED"} · {record.direction} · {record.signal}</small><b>{record.symbol} · {record.interval}m</b><span>{record.marketRegime} · {ru ? "обнаружен" : "detected"} {new Date(record.candleTime).toLocaleString(dateLocale)}</span></div><strong className="purple">{ru ? "НЕ ПОДТВЕРЖДЁН" : "UNCONFIRMED"} · {record.status}</strong></header>
         <div className="signal-plan"><Metric label={ru ? "ВХОД" : "ENTRY"} value={formatPrice(record.price)} /><Metric label={ru ? "СТОП" : "STOP"} value={formatPrice(record.stop)} /><Metric label={ru ? "ЦЕЛЬ" : "TARGET"} value={formatPrice(record.target)} /><Metric label={ru ? "РИСК / ДОХОД" : "RISK / REWARD"} value={`${record.riskReward.toFixed(2)}R`} /><Metric label={ru ? "ИСТЕКАЕТ" : "EXPIRES"} value={new Date(record.expiryTime).toLocaleString(dateLocale)} /><Metric label={ru ? "КАЧЕСТВО ДАННЫХ" : "DATA QUALITY"} value={`${record.dataQuality}/100`} /></div>
         <div className="signal-evidence"><div><small>{ru ? "ПОЧЕМУ НЕ ПОДТВЕРЖДЁН" : "WHY UNCONFIRMED"}</small><p className="red">{record.rejectionReasons?.join(" · ") || (ru ? "Ожидаются обязательные проверки." : "Required confirmation gates are pending.")}</p></div><div><small>{ru ? "ИСХОДНЫЙ СИГНАЛ" : "SOURCE SIGNAL"}</small><p>{record.reasons.join(" · ")}</p></div></div>
+      </article>)}</div>
+      <div className="signal-cards historical-signal-cards">{visibleHistorical.slice(0, 60).map((record) => <article className={`signal-card historical-signal ${record.profitable ? "signal-profit" : "signal-loss"}`} key={record.id}>
+        <header><div><small>{ru ? "ИСТОРИЧЕСКИЙ ТЕСТ" : "HISTORICAL TEST"} · {record.partition} · {record.direction}</small><b>{record.symbol} · {record.interval}m · {record.setup}</b><span>{record.regime} · {ru ? "вход" : "entry"} {new Date(record.entryTime).toLocaleString(dateLocale)} · {ru ? "выход" : "exit"} {new Date(record.exitTime).toLocaleString(dateLocale)}</span></div><strong className={record.profitable ? "green" : "red"}>{record.outcome} · {record.resultR >= 0 ? "+" : ""}{record.resultR.toFixed(3)}R</strong></header>
+        <div className="signal-plan"><Metric label={ru ? "ВХОД" : "ENTRY"} value={formatPrice(record.entry)} /><Metric label={ru ? "СТОП" : "STOP"} value={formatPrice(record.stop)} /><Metric label={ru ? "ЦЕЛЬ" : "TARGET"} value={formatPrice(record.target)} /><Metric label={ru ? "РЕЗУЛЬТАТ" : "RESULT"} value={`${record.resultR >= 0 ? "+" : ""}${record.resultR.toFixed(3)}R`} /><Metric label={ru ? "ИЗДЕРЖКИ" : "COSTS"} value={`${(record.executionCostR + record.fundingCostR).toFixed(3)}R`} /><Metric label={ru ? "СВЕЧЕЙ В СДЕЛКЕ" : "HOLDING CANDLES"} value={String(record.holdingCandles)} /></div>
       </article>)}</div>
       <div className="signal-cards">{visibleConfirmed.length ? visibleConfirmed.map((record) => <article className="signal-card signal-confirmed" key={record.id}>
         <header><div><small>{ru ? "ПОДТВЕРЖДЁН" : "CONFIRMED"} · {record.direction} · {record.signal}</small><b>{record.symbol} · {record.interval}m</b><span>{record.marketRegime} · {ru ? "подтверждён" : "confirmed"} {new Date(record.candleTime).toLocaleString(dateLocale)}{record.resolvedAt ? ` · ${ru ? "завершён" : "resolved"} ${new Date(record.resolvedAt).toLocaleString(dateLocale)}` : ""}</span></div><strong className={record.status === "CONFIRMED" || record.status === "ACTIVE" || record.status === "TARGET_REACHED" ? "green" : "purple"}>{record.strategyLifecycleStatus} · {record.status}</strong></header>

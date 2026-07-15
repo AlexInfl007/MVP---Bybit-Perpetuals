@@ -28,6 +28,7 @@ import { conservativeCryptoCorrelationGroup, evaluateRisk, type RiskRequest } fr
 import { calculatePaperMetrics, createPaperTrade, evaluateDegradation, qualifyPaperTrading, reconcilePaperTrade, type PaperBacktestReference, type PaperTrade } from "../src/lib/paper-trading.ts";
 import { canTransitionStrategy, deriveStrategyLifecycle } from "../src/lib/strategy-lifecycle.ts";
 import { evaluateLiveProfitabilityFilter, type ProfitabilityFilterInput, type ProfitabilityFilterGateId } from "../src/lib/profitability-filter.ts";
+import { calculateHistoricalSignalStats, collectHistoricalSignalOpportunities } from "../src/lib/historical-signals.ts";
 import type { SetupEligibility } from "../src/lib/strategy-validation.ts";
 
 const step = 900_000;
@@ -995,6 +996,45 @@ test("chart annotations align timestamps to candles and expose structure, signal
   assert.ok(markers.some((marker) => marker.text === "TP"));
   assert.ok(markers.some((marker) => marker.text === "SWEEP"));
   assert.ok(markers.some((marker) => ["HH", "IMP", "RANGE", "EXP", "COMP", "BOS", "CHOCH"].includes(marker.text)));
+});
+
+test("historical opportunities preserve entry, exit and realized profitability for statistics", () => {
+  const trade = (resultR: number, outcome: BacktestTrade["outcome"], signalTime: number): BacktestTrade => ({
+    setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "RANGE", signalTime,
+    entryTime: signalTime + 1, exitTime: signalTime + 2, entry: 100, stop: 99, target: 102,
+    resultR, executionCostR: 0.05, fundingCostR: 0.01, fundingSettlements: 1, costR: 0.06,
+    holdingCandles: 2, terminalAtSegmentEnd: false, outcome,
+  });
+  const records = collectHistoricalSignalOpportunities("BTCUSDT", "15", {
+    train: { tradeLog: [trade(1.94, "TARGET", 1_000)] },
+    validation: { tradeLog: [trade(-1.06, "STOP", 2_000)] },
+    outOfSample: { tradeLog: [trade(0.44, "TIME_EXIT", 3_000)] },
+  });
+  const stats = calculateHistoricalSignalStats(records);
+  assert.equal(records[0].partition, "OUT_OF_SAMPLE");
+  assert.equal(records[0].profitable, true);
+  assert.equal(stats.total, 3);
+  assert.equal(stats.profitable, 2);
+  assert.equal(stats.unprofitable, 1);
+  assert.equal(stats.timeExits, 1);
+  assert.ok(Math.abs(stats.expectancyR - 0.44) < 1e-9);
+  assert.ok(Math.abs(stats.netR - 1.32) < 1e-9);
+});
+
+test("chart annotations show historical entry result and exit outcome", () => {
+  const candles = baseCandles(80);
+  const markers = buildChartAnnotationMarkers({
+    candles, candidate: null, levels: [], structureEvents: [], signals: [],
+    historicalSignals: [{
+      id: "historical-1", source: "HISTORICAL_BACKTEST", partition: "OUT_OF_SAMPLE",
+      symbol: "BTCUSDT", interval: "15", setup: "LIQUIDITY_RECLAIM_LONG", direction: "LONG", regime: "RANGE",
+      signalTime: candles[50].t, entryTime: candles[51].t, exitTime: candles[55].t,
+      entry: 100, stop: 99, target: 102, resultR: 1.9, outcome: "TARGET", profitable: true,
+      executionCostR: 0.05, fundingCostR: 0.01, holdingCandles: 4,
+    }],
+  });
+  assert.ok(markers.some((marker) => marker.time === candles[51].t && marker.text === "H+"));
+  assert.ok(markers.some((marker) => marker.time === candles[55].t && marker.text === "TP"));
 });
 
 test("chart annotations expose bounded volume and open-interest markers", () => {

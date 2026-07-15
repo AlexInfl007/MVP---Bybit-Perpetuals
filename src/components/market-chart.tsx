@@ -27,6 +27,7 @@ import type { LiquidityLevel } from "@/lib/liquidity-analysis";
 import { detectMarketStructure } from "@/lib/market-explanation";
 import type { SignalRecord } from "@/components/terminal-views";
 import { DATA_WINDOWS, INTERVAL_MS, type SupportedInterval } from "@/lib/strategy-config";
+import type { HistoricalSignalOpportunity } from "@/lib/historical-signals";
 
 type LayerKey = "signals" | "liquidity" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes";
 const layerLabels: Record<LayerKey, string> = {
@@ -66,6 +67,7 @@ type MarketChartProps = {
   levels: LiquidityLevel[];
   market: Market;
   signals: SignalRecord[];
+  historicalSignals: HistoricalSignalOpportunity[];
 };
 
 const chartCandle = (item: Candle): CandlestickData<Time> => ({
@@ -82,7 +84,7 @@ const volumeBar = (item: Candle): HistogramData<Time> => ({
   color: item.c >= item.o ? "rgba(19,217,155,.35)" : "rgba(244,91,119,.35)",
 });
 
-export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals }: MarketChartProps) {
+export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals, historicalSignals }: MarketChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -289,6 +291,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       levels: layers.liquidity ? levels : [],
       structureEvents: layers.structure ? structureEvents : [],
       signals: layers.signals ? signals.filter((signal) => signal.symbol === symbol && signal.interval === interval) : [],
+      historicalSignals: layers.signals ? historicalSignals : [],
       market,
       showVolumeMarkers: layers.volume,
       showOpenInterestMarkers: layers.openInterest,
@@ -296,7 +299,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       showLiquidationMarkers: layers.liquidity,
     }).map((marker) => ({ ...marker, time: Math.floor(marker.time / 1_000) as UTCTimestamp }));
     markersRef.current?.setMarkers(markers);
-  }, [analysis, candles, interval, layers, levels, market, signals, structureEvents, symbol]);
+  }, [analysis, candles, historicalSignals, interval, layers, levels, market, signals, structureEvents, symbol]);
 
   useEffect(() => {
     if (!liveCandle || !candleSeriesRef.current || !volumeSeriesRef.current) return;

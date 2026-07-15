@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   DataHealthView,
   DiagnosticsView,
@@ -44,6 +44,7 @@ import { calculatePaperMetrics, createPaperTrade, evaluateDegradation, qualifyPa
 import { deriveStrategyLifecycle } from "@/lib/strategy-lifecycle";
 import { journalSyncState, loadServerJournal, mergeJournalClientRecords, saveServerJournal, type JournalSyncState } from "@/lib/journal-client";
 import { evaluateLiveProfitabilityFilter } from "@/lib/profitability-filter";
+import { collectHistoricalSignalOpportunities } from "@/lib/historical-signals";
 
 const tabs = ["Terminal", "Scanner", "Signals", "Paper", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
 const timeframes = [
@@ -688,6 +689,11 @@ export default function Terminal() {
   const activeMtf = mtfAnalysis?.symbol === symbol && mtfAnalysis.setupTimeframe === interval ? mtfAnalysis : null;
   const validationVerdict = validation[`${symbol}:${interval}`];
   const profitabilityEvidence = profitability[`${symbol}:${interval}`];
+  const historicalSignals = useMemo(() => profitabilityEvidence ? collectHistoricalSignalOpportunities(symbol, interval, {
+    train: profitabilityEvidence.evidence.train,
+    validation: profitabilityEvidence.evidence.validation,
+    outOfSample: profitabilityEvidence.evidence.outOfSample,
+  }) : [], [interval, profitabilityEvidence, symbol]);
   const activeSetupDecision = analysis?.candidate ? profitabilityEvidence?.decision.setupEligibility[analysis.candidate.setup] : null;
   const chartLevels = [
     ...detectLiquidityLevels(candles, interval, activeMarket, 16),
@@ -860,6 +866,7 @@ export default function Terminal() {
               levels={chartLevels}
               market={activeMarket}
               signals={signals}
+              historicalSignals={historicalSignals}
             />
             ) : (
               <div className="chart-loading">
@@ -997,7 +1004,7 @@ export default function Terminal() {
               locale={locale}
             />
           )}{" "}
-          {tab === "Signals" && <SignalsView records={signals} locale={locale} />}{" "}
+          {tab === "Signals" && <SignalsView records={signals} historicalRecords={historicalSignals} locale={locale} />}{" "}
           {tab === "Paper" && <PaperTradingView trades={paperTrades} lifecycle={activeStrategyLifecycle} degradation={activeDegradation} qualification={activePaperQualification} persistence={journalSync} locale={locale} />}{" "}
           {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} locale={locale} />}{" "}
           {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} locale={locale} />}{" "}

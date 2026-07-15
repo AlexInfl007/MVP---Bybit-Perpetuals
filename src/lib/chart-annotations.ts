@@ -3,6 +3,7 @@ import { detectCandidate, type Candidate, type Candle, type Market, type SetupId
 import type { StructureEvent } from "./market-explanation.ts";
 import type { LiquidityLevel } from "./liquidity-analysis.ts";
 import type { SignalStatus } from "./signal-store.ts";
+import type { HistoricalSignalOpportunity } from "./historical-signals.ts";
 
 export type ChartAnnotationMarker = {
   time: number;
@@ -36,6 +37,7 @@ export function buildChartAnnotationMarkers({
   levels,
   structureEvents,
   signals,
+  historicalSignals = [],
   market,
   showVolumeMarkers = true,
   showOpenInterestMarkers = true,
@@ -47,6 +49,7 @@ export function buildChartAnnotationMarkers({
   levels: LiquidityLevel[];
   structureEvents: StructureEvent[];
   signals: ChartSignal[];
+  historicalSignals?: HistoricalSignalOpportunity[];
   market?: Market | null;
   showVolumeMarkers?: boolean;
   showOpenInterestMarkers?: boolean;
@@ -87,6 +90,29 @@ export function buildChartAnnotationMarkers({
         color: signal.status === "TARGET_REACHED" ? "#17d89b" : signal.status === "STOPPED" ? "#f05a78" : "#9aa3b2",
         shape: signal.status === "TARGET_REACHED" ? "circle" : signal.status === "STOPPED" ? "square" : "circle",
         text: signal.status === "TARGET_REACHED" ? "TP" : signal.status === "STOPPED" ? "SL" : "TIME",
+      });
+    }
+  }
+
+  const firstTime = candles[0].t;
+  const lastTime = candles.at(-1)!.t;
+  for (const signal of historicalSignals
+    .filter((item) => item.entryTime >= firstTime && item.entryTime <= lastTime)
+    .slice(0, 40)) {
+    markers.push({
+      time: alignMarkerTime(candles, signal.entryTime),
+      position: signal.direction === "LONG" ? "belowBar" : "aboveBar",
+      color: signal.profitable ? "#17d89b" : "#f05a78",
+      shape: signal.direction === "LONG" ? "arrowUp" : "arrowDown",
+      text: signal.profitable ? "H+" : "H-",
+    });
+    if (signal.exitTime >= firstTime && signal.exitTime <= lastTime) {
+      markers.push({
+        time: alignMarkerTime(candles, signal.exitTime),
+        position: signal.direction === "LONG" ? "aboveBar" : "belowBar",
+        color: signal.outcome === "TARGET" ? "#17d89b" : signal.outcome === "STOP" ? "#f05a78" : "#9aa3b2",
+        shape: signal.outcome === "STOP" ? "square" : "circle",
+        text: signal.outcome === "TARGET" ? "TP" : signal.outcome === "STOP" ? "SL" : "TIME",
       });
     }
   }
