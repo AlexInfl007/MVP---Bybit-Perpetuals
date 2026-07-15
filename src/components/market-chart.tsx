@@ -262,6 +262,14 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       priceLineVisible: false,
       lastValueVisible: true,
     }, 1);
+    orderFlow.createPriceLine({
+      price: 0,
+      color: "rgba(135,108,255,.55)",
+      lineWidth: 1,
+      lineStyle: LineStyle.Dotted,
+      axisLabelVisible: true,
+      title: "AOFP",
+    });
     chart.panes()[1]?.setHeight(120);
     chartRef.current = chart;
     candleSeriesRef.current = series;
@@ -319,10 +327,10 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     series.applyOptions({ visible: layers.orderFlow });
     const combined = new Map(storedOrderFlow.map((bar) => [bar.start, bar]));
     for (const bar of orderFlowBars) combined.set(bar.start, bar);
-    series.setData([...combined.values()].sort((a, b) => a.start - b.start).filter((bar) => bar.score !== null).map((bar) => ({
+    series.setData([...combined.values()].sort((a, b) => a.start - b.start).map((bar) => ({
       time: Math.floor(bar.start / 1_000) as UTCTimestamp,
-      value: bar.score as number,
-      color: bar.confidence < 45 ? "rgba(105,115,134,.55)" : (bar.score as number) >= 0 ? "rgba(19,217,155,.75)" : "rgba(244,91,119,.75)",
+      value: bar.score ?? 0,
+      color: bar.score === null || bar.confidence < 45 ? "rgba(105,115,134,.72)" : bar.score >= 0 ? "rgba(19,217,155,.82)" : "rgba(244,91,119,.82)",
     })));
   }, [layers.orderFlow, orderFlowBars, storedOrderFlow]);
 
@@ -470,6 +478,14 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         ))}
       </div>
       <div className="chart-canvas" ref={containerRef} aria-label={`${symbol} ${interval} minute interactive candlestick chart`} />
+      {layers.orderFlow && (
+        <div className="aofp-pane-label" aria-live="polite">
+          <b>AXIOM ORDER FLOW PRESSURE</b>
+          <span>{orderFlowBars.at(-1)?.state ?? "CONNECTING"}</span>
+          <strong>{orderFlowBars.at(-1)?.score ?? "—"}</strong>
+          <small>CONF {orderFlowBars.at(-1)?.confidence ?? 0}%</small>
+        </div>
+      )}
       <div className="context-overlays">
         {layers.openInterest && analysis && <span>OI Δ {analysis.oiChange.toFixed(2)}%</span>}
         {layers.funding && <span>Funding {(fundingRate * 100).toFixed(4)}%</span>}

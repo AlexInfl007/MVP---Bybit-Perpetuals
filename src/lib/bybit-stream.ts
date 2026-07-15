@@ -71,11 +71,11 @@ export function parseBybitStreamMessage(payload: unknown, symbol: string, interv
   }
   if (message.topic === `publicTrade.${symbol}`) {
     const rows = Array.isArray(message.data) ? message.data : [message.data];
-    const sequence = Number(message.seq);
     const items = rows.flatMap((value) => {
       const item = object(value);
       if (!item || !finiteString(String(item.p), true) || !finiteString(String(item.v), true) ||
         (item.S !== "Buy" && item.S !== "Sell") || !Number.isInteger(Number(item.T)) || Number(item.T) <= 0 || typeof item.i !== "string") return [];
+      const sequence = Number(item.seq);
       return [{ id: item.i, price: String(item.p), size: String(item.v), side: item.S as "Buy" | "Sell", time: String(item.T), sequence: Number.isInteger(sequence) ? sequence : null }];
     });
     return items.length ? { type: "public-trade", symbol, interval, items, receivedAt } : null;
