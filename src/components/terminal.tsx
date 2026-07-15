@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   DataHealthView,
   DiagnosticsView,
@@ -64,6 +64,23 @@ const symbols = [
   "ADAUSDT",
 ] as const;
 
+type Locale = "en" | "ru";
+const localeKey = "axiom-flow:locale";
+const localeEvent = "axiom-flow:locale-change";
+function localeSnapshot(): Locale {
+  const stored = window.localStorage.getItem(localeKey);
+  return stored === "ru" ? "ru" : "en";
+}
+function subscribeLocale(onChange: () => void) {
+  window.addEventListener("storage", onChange);
+  window.addEventListener(localeEvent, onChange);
+  return () => { window.removeEventListener("storage", onChange); window.removeEventListener(localeEvent, onChange); };
+}
+function updateLocale(locale: Locale) {
+  window.localStorage.setItem(localeKey, locale);
+  window.dispatchEvent(new Event(localeEvent));
+}
+
 type ValidationPayload = {
   decision: ProfitabilityDecision;
   calculatedAt: number;
@@ -100,7 +117,7 @@ function accountRiskState(draft: RiskAccountDraft, records: SignalRecord[]): Acc
     equity: Number(draft.equity), peakEquity: Number(draft.peakEquity), availableMargin: Number(draft.availableMargin),
     leverage: Number(draft.leverage), maintenanceMarginRate: Number(draft.maintenanceMarginPercent) / 100,
     dailyPnl: Number(draft.dailyPnl), weeklyPnl: Number(draft.weeklyPnl), consecutiveLosses, lastLossAt,
-    openPositions: records.filter((record) => record.status === "CONFIRMED" || record.status === "ACTIVE").map((record) => ({
+    openPositions: records.filter((record): record is SignalRecord & { riskDecision: NonNullable<SignalRecord["riskDecision"]> } => (record.status === "CONFIRMED" || record.status === "ACTIVE") && Boolean(record.riskDecision)).map((record) => ({
       symbol: record.symbol, direction: record.direction, quantity: record.riskDecision.calculations.positionSize,
       entry: record.price, currentPrice: record.price, stop: record.stop, correlationGroup: conservativeCryptoCorrelationGroup(),
     })),
@@ -252,6 +269,10 @@ export default function Terminal() {
   const streamStatusRef = useRef<StreamStatus>("connecting");
   const signalsRef = useRef<SignalRecord[]>(signals);
   const paperTradesRef = useRef<PaperTrade[]>(paperTrades);
+  const locale = useSyncExternalStore<Locale>(subscribeLocale, localeSnapshot, () => "en");
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
   useEffect(() => {
     const controller = new AbortController();
     loadServerJournal(controller.signal).then(({ snapshot, persistence }) => {
@@ -386,6 +407,17 @@ export default function Terminal() {
         featureSnapshot: { regime: candidate.regime, atrPercent: nextAnalysis.atr / nextAnalysis.last.c * 100, relativeVolume: nextAnalysis.volRatio, score: candidate.score, dataQuality },
         backtestReference: baseline,
       }) : null;
+      const observedId = candidate && nextAnalysis ? `observed-${symbol}-${interval}-${nextAnalysis.last.t}-${candidate.setup}` : null;
+      const rejectionReasons = candidate ? [
+        ...candidate.rejectionReasons,
+        ...(!validationEvidence ? ["Historical validation is not available"] : []),
+        ...(profitabilityFilter?.liveAllowed !== true ? profitabilityFilter?.failedReasons ?? ["Profitability filter has not approved the setup"] : []),
+        ...(!timeframeAllowed ? [currentMtf ? `MTF: ${currentMtf.verdict}. ${currentMtf.reasons.join(" · ")}` : "Higher-timeframe confirmation is not available"] : []),
+        ...(!nextCriticalHealth.passed ? [nextCriticalHealth.reason] : []),
+        ...(liveRiskDecision?.allowed !== true ? [liveRiskDecision ? `Risk engine: ${liveRiskDecision.status}` : "Risk account inputs are incomplete"] : []),
+        ...(!paperCreation?.trade ? [paperCreation?.reasons.join(" · ") || "Paper observation is not eligible"] : []),
+        ...(!(strategyLifecycle?.status === "PAPER_TRADING" || strategyLifecycle?.status === "LIMITED_LIVE") ? [`Lifecycle: ${strategyLifecycle?.status ?? "not ready"}`] : []),
+      ] : [];
       setSignals((current) => reconcileSignals(
         current,
         symbol,
@@ -395,6 +427,25 @@ export default function Terminal() {
         INTERVAL_MS[interval as SupportedInterval],
         STRATEGY.maxHoldingCandles,
       ));
+      if (candidate && nextAnalysis && livePlan && observedId) {
+        const observation: SignalRecord = {
+          id: observedId, symbol, interval, signal: candidate.setup, score: candidate.score,
+          price: livePlan.entry, stop: livePlan.stop, target: livePlan.target, direction: livePlan.direction,
+          riskReward: livePlan.riskReward,
+          expiryTime: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval] * STRATEGY.maxHoldingCandles,
+          invalidationCondition: `${livePlan.direction === "LONG" ? "Close or trade at/below" : "Close or trade at/above"} ${formatPrice(livePlan.stop)}`,
+          createdAt: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval], candleTime: nextAnalysis.last.t, status: "FORMING", confirmationStatus: "UNCONFIRMED",
+          rejectionReasons: [...new Set(rejectionReasons)], reasons: candidate.reasons,
+          strategyVersion: STRATEGY.version, parameterVersion: STRATEGY.parameterVersion,
+          validationStatus: setupDecision?.status ?? "NOT_VALIDATED", marketRegime: candidate.regime,
+          confirmationCandle: { ...nextAnalysis.last }, dataQuality,
+          confirmingFactors: candidate.reasons, counterFactors: candidate.rejectionReasons,
+          nearestLiquidity: null, targetLiquidity: null, scoreComponents: [],
+        };
+        setSignals((current) => current.some((record) => record.id === observedId)
+          ? current.map((record) => record.id === observedId ? { ...record, rejectionReasons: observation.rejectionReasons } : record)
+          : [observation, ...current].slice(0, 200));
+      }
       if (
         nextAnalysis &&
         candidate?.accepted &&
@@ -411,7 +462,7 @@ export default function Terminal() {
         (strategyLifecycle?.status === "PAPER_TRADING" || strategyLifecycle?.status === "LIMITED_LIVE")
       ) {
         const createdPaperTrade = paperCreation.trade;
-        const id = `${symbol}-${interval}-${nextAnalysis.last.t}-${nextAnalysis.signal}`;
+        const id = observedId!;
         const currentMtfLevels = mtfAnalysis?.symbol === symbol ? mtfLevels : [];
         const signalLevels = [...detectLiquidityLevels(nextCandles, interval, nextMarket, 16), ...currentMtfLevels];
         const nearest = [...signalLevels].sort((a, b) => a.distancePercent - b.distancePercent)[0] ?? null;
@@ -444,7 +495,7 @@ export default function Terminal() {
           return next;
         });
         setSignals((current) =>
-          current.some((item) => item.id === id)
+          current.some((item) => item.id === id && item.confirmationStatus === "CONFIRMED")
             ? current
             : [
                 {
@@ -460,9 +511,11 @@ export default function Terminal() {
                   riskReward: livePlan.riskReward,
                   expiryTime: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval] * STRATEGY.maxHoldingCandles,
                   invalidationCondition: `${livePlan.direction === "LONG" ? "Close or trade at/below" : "Close or trade at/above"} ${formatPrice(livePlan.stop)}`,
-                  createdAt: nextMarket.receivedAt,
+                  createdAt: nextAnalysis.last.t + INTERVAL_MS[interval as SupportedInterval],
                   candleTime: nextAnalysis.last.t,
                   status: "CONFIRMED" as const,
+                  confirmationStatus: "CONFIRMED" as const,
+                  rejectionReasons: [],
                   reasons: candidate.reasons,
                   strategyVersion: STRATEGY.version,
                   parameterVersion: STRATEGY.parameterVersion,
@@ -506,8 +559,8 @@ export default function Terminal() {
                   paperTradeId: createdPaperTrade.id,
                   strategyLifecycleStatus: strategyLifecycle.status,
                 },
-                ...current,
-              ].slice(0, 50),
+                ...current.filter((item) => item.id !== observedId),
+              ].slice(0, 200),
         );
       }
     } catch (reason) {
@@ -747,6 +800,8 @@ export default function Terminal() {
         setTab={setTab}
         latency={activeMarket && !error ? latency : null}
         streamStatus={stream.status}
+        locale={locale}
+        setLocale={updateLocale}
       />
       <TickerBar
         symbol={symbol}
@@ -754,12 +809,13 @@ export default function Terminal() {
         market={activeMarket}
         price={price}
         change={change}
+        locale={locale}
       />
       {((error && stream.status !== "connected") ||
         stream.status === "stale" ||
         stream.status === "error") && (
         <div className="warning">
-          Market data is unavailable or stale. New signals are paused. · {error}
+          {locale === "ru" ? "Рыночные данные недоступны или устарели. Новые сигналы приостановлены." : "Market data is unavailable or stale. New signals are paused."} · {error}
           {!error && `WebSocket ${stream.status}`}
         </div>
       )}
@@ -771,6 +827,7 @@ export default function Terminal() {
             market={activeMarket}
             analysis={analysis}
             change={change}
+            locale={locale}
           />
           <section className="center">
             <div className="charthead">
@@ -787,7 +844,7 @@ export default function Terminal() {
                 ))}
               </div>
               <div className="charttools">
-                <span>CALCULATED OVERLAYS</span>
+                <span>{locale === "ru" ? "РАСЧЁТНЫЕ СЛОИ" : "CALCULATED OVERLAYS"}</span>
               </div>
             </div>
             {loading && !activeMarket ? (
@@ -812,8 +869,8 @@ export default function Terminal() {
               </div>
             )}
             <div className="chartfoot">
-              <span>ESTIMATED LIQUIDITY HYPOTHESES · NOT GUARANTEED ORDERS</span>
-              <span>Closed-candle analysis · {interval}m</span>
+              <span>{locale === "ru" ? "ОЦЕНОЧНЫЕ ГИПОТЕЗЫ ЛИКВИДНОСТИ · НЕ ГАРАНТИРОВАННЫЕ ОРДЕРА" : "ESTIMATED LIQUIDITY HYPOTHESES · NOT GUARANTEED ORDERS"}</span>
+              <span>{locale === "ru" ? "Анализ закрытой свечи" : "Closed-candle analysis"} · {interval}m</span>
             </div>
             <MultiTimeframePanel symbol={symbol} interval={interval} onLevels={setMtfLevels} onAnalysis={setMtfAnalysis} />
             <WhyPriceMoving explanation={explanation} />
@@ -831,15 +888,15 @@ export default function Terminal() {
                   <small>/100</small>
                 </div>
                 <div>
-                  <small>SIGNAL SCORE</small>
+                  <small>{locale === "ru" ? "ОЦЕНКА СИГНАЛА" : "SIGNAL SCORE"}</small>
                   <b>
-                    {signalQualified ? "PAPER GATES PASSED" : "WAITING"}
+                    {signalQualified ? (locale === "ru" ? "ПРОВЕРКИ ПРОЙДЕНЫ" : "PAPER GATES PASSED") : (locale === "ru" ? "ОЖИДАНИЕ" : "WAITING")}
                   </b>
-                  <p>Rule-based confluence model</p>
+                  <p>{locale === "ru" ? "Правиловая модель совпадения факторов" : "Rule-based confluence model"}</p>
                 </div>
               </div>
               <div className="signal" title={analysis?.candidate && !signalQualified ? signalBlockReason : undefined}>
-                <small>PAPER SCENARIO</small>
+                <small>{locale === "ru" ? "НАБЛЮДАЕМЫЙ СЦЕНАРИЙ" : "PAPER SCENARIO"}</small>
                 <b>
                   {analysis?.candidate && !signalQualified
                     ? `FILTERED · ${analysis.candidate.setup}`
@@ -858,29 +915,29 @@ export default function Terminal() {
                 </p>
               </div>
               <div className="risk">
-                <small>RISK MAP</small>
+                <small>{locale === "ru" ? "КАРТА РИСКА" : "RISK MAP"}</small>
                 <p>
-                  <span>ENTRY</span>
+                  <span>{locale === "ru" ? "ВХОД" : "ENTRY"}</span>
                   <b>{displayPlan ? formatPrice(displayPlan.entry) : "—"}</b>
                 </p>
                 <p>
-                  <span>INVALIDATION</span>
+                  <span>{locale === "ru" ? "ИНВАЛИДАЦИЯ" : "INVALIDATION"}</span>
                   <b>{displayPlan ? formatPrice(displayPlan.stop) : "—"}</b>
                 </p>
                 <p>
-                  <span>TARGET</span>
+                  <span>{locale === "ru" ? "ЦЕЛЬ" : "TARGET"}</span>
                   <b>{displayPlan ? formatPrice(displayPlan.target) : "—"}</b>
                 </p>
                 <p>
-                  <span>RISK STATUS</span>
+                  <span>{locale === "ru" ? "СТАТУС РИСКА" : "RISK STATUS"}</span>
                   <b className={activeRiskDecision?.allowed ? "green" : "purple"}>{activeRiskDecision?.status ?? "INPUT REQUIRED"}</b>
                 </p>
                 <p>
-                  <span>POSITION SIZE</span>
+                  <span>{locale === "ru" ? "РАЗМЕР ПОЗИЦИИ" : "POSITION SIZE"}</span>
                   <b>{activeRiskDecision ? activeRiskDecision.calculations.positionSize.toFixed(6) : "—"}</b>
                 </p>
                 <p>
-                  <span>LIFECYCLE</span>
+                  <span>{locale === "ru" ? "ЖИЗНЕННЫЙ ЦИКЛ" : "LIFECYCLE"}</span>
                   <b>{activeStrategyLifecycle?.status ?? "NOT READY"}</b>
                 </p>
               </div>
@@ -888,11 +945,11 @@ export default function Terminal() {
           </section>
           <aside className="orderbook">
             <div className="panel-title">
-              ORDER BOOK <span>LIVE</span>
+              {locale === "ru" ? "СТАКАН" : "ORDER BOOK"} <span>{locale === "ru" ? "ОНЛАЙН" : "LIVE"}</span>
             </div>
             <div className="obhead">
-              <span>PRICE (USDT)</span>
-              <span>SIZE</span>
+              <span>{locale === "ru" ? "ЦЕНА (USDT)" : "PRICE (USDT)"}</span>
+              <span>{locale === "ru" ? "ОБЪЁМ" : "SIZE"}</span>
             </div>
             <div className="obrows">
               {orderRows.map((row) => (
@@ -910,10 +967,10 @@ export default function Terminal() {
             </div>
             <div className="mid">
               <b>{price ? formatPrice(price) : "—"}</b>
-              <span>Mark price</span>
+              <span>{locale === "ru" ? "Маркировочная цена" : "Mark price"}</span>
             </div>
             <div className="imb">
-              <small>BOOK IMBALANCE</small>
+              <small>{locale === "ru" ? "ДИСБАЛАНС СТАКАНА" : "BOOK IMBALANCE"}</small>
               <div>
                 <i
                   style={{ width: `${((analysis?.imbalance || 0) + 1) * 50}%` }}
@@ -937,13 +994,14 @@ export default function Terminal() {
           {tab === "Scanner" && (
             <ScannerView
               onOpen={() => setTab("Terminal")}
+              locale={locale}
             />
           )}{" "}
-          {tab === "Signals" && <SignalsView records={signals} />}{" "}
-          {tab === "Paper" && <PaperTradingView trades={paperTrades} lifecycle={activeStrategyLifecycle} degradation={activeDegradation} qualification={activePaperQualification} persistence={journalSync} />}{" "}
-          {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} />}{" "}
-          {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} />}{" "}
-          {tab === "Risk" && <RiskView draft={riskAccount} decision={activeRiskDecision} onChange={(field, value) => setRiskAccount((current) => ({ ...current, [field]: value }))} />}{" "}
+          {tab === "Signals" && <SignalsView records={signals} locale={locale} />}{" "}
+          {tab === "Paper" && <PaperTradingView trades={paperTrades} lifecycle={activeStrategyLifecycle} degradation={activeDegradation} qualification={activePaperQualification} persistence={journalSync} locale={locale} />}{" "}
+          {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} locale={locale} />}{" "}
+          {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} locale={locale} />}{" "}
+          {tab === "Risk" && <RiskView draft={riskAccount} decision={activeRiskDecision} onChange={(field, value) => setRiskAccount((current) => ({ ...current, [field]: value }))} locale={locale} />}{" "}
           {tab === "Backtest" && (
             <AdvancedBacktestView
               symbol={symbol}
@@ -968,11 +1026,15 @@ function Header({
   setTab,
   latency,
   streamStatus,
+  locale,
+  setLocale,
 }: {
   tab: (typeof tabs)[number];
   setTab: (tab: (typeof tabs)[number]) => void;
   latency: number | null;
   streamStatus: StreamStatus;
+  locale: "en" | "ru";
+  setLocale: (locale: "en" | "ru") => void;
 }) {
   return (
     <header>
@@ -980,10 +1042,10 @@ function Header({
         <span className="brandmark">A</span>
         <div>
           <b>AXIOM FLOW</b>
-          <small>LIQUIDITY INTELLIGENCE</small>
+          <small>{locale === "ru" ? "АНАЛИТИКА ЛИКВИДНОСТИ" : "LIQUIDITY INTELLIGENCE"}</small>
         </div>
       </div>
-      <nav aria-label="Terminal sections">
+      <nav aria-label={locale === "ru" ? "Разделы терминала" : "Terminal sections"}>
         {tabs.map((item) => (
           <button
             type="button"
@@ -992,10 +1054,11 @@ function Header({
             aria-pressed={tab === item}
             key={item}
           >
-            {item}
+            {locale === "ru" ? ({ Terminal: "Терминал", Scanner: "Сканер", Signals: "Сигналы", Paper: "Симуляция", Diagnostics: "Диагностика", "Data Health": "Данные", Risk: "Риск", Backtest: "Бэктест" } as Record<string, string>)[item] : item}
           </button>
         ))}
       </nav>
+      <label className="language-select"><span>{locale === "ru" ? "Язык" : "Language"}</span><select aria-label={locale === "ru" ? "Язык приложения" : "Application language"} value={locale} onChange={(event) => setLocale(event.target.value as "en" | "ru")}><option value="en">EN</option><option value="ru">RU</option></select></label>
       <div className="status">
         <i className={streamStatus !== "connected" ? "bad" : ""} />
         {streamStatus.toUpperCase()}
@@ -1010,12 +1073,14 @@ function TickerBar({
   market,
   price,
   change,
+  locale,
 }: {
   symbol: string;
   setSymbol: (value: string) => void;
   market: Market | null;
   price: number;
   change: number;
+  locale: "en" | "ru";
 }) {
   return (
     <section className="tickerbar">
@@ -1039,25 +1104,25 @@ function TickerBar({
         </span>
       </div>
       <Metric
-        label="24H TURNOVER"
+        label={locale === "ru" ? "ОБОРОТ ЗА 24Ч" : "24H TURNOVER"}
         value={market ? compact(+market.ticker.turnover24h) : "—"}
       />
       <Metric
-        label="OPEN INTEREST"
+        label={locale === "ru" ? "ОТКРЫТЫЙ ИНТЕРЕС" : "OPEN INTEREST"}
         value={
           market ? `$${compact(+market.ticker.openInterest * price)}` : "—"
         }
         accent
       />
       <Metric
-        label="FUNDING / 8H"
+        label={locale === "ru" ? "ФАНДИНГ / 8Ч" : "FUNDING / 8H"}
         value={
           market ? `${(+market.ticker.fundingRate * 100).toFixed(4)}%` : "—"
         }
       />
       <div className="source">
-        <small>DATA SOURCE</small>
-        <b>{market ? "BYBIT · REAL-TIME" : "AWAITING BYBIT"}</b>
+        <small>{locale === "ru" ? "ИСТОЧНИК ДАННЫХ" : "DATA SOURCE"}</small>
+        <b>{market ? (locale === "ru" ? "BYBIT · РЕАЛЬНОЕ ВРЕМЯ" : "BYBIT · REAL-TIME") : (locale === "ru" ? "ОЖИДАНИЕ BYBIT" : "AWAITING BYBIT")}</b>
       </div>
     </section>
   );
@@ -1068,16 +1133,18 @@ function Watchlist({
   market,
   analysis,
   change,
+  locale,
 }: {
   symbol: string;
   setSymbol: (value: string) => void;
   market: Market | null;
   analysis: ReturnType<typeof analyze>;
   change: number;
+  locale: "en" | "ru";
 }) {
   return (
     <aside className="watch">
-      <div className="panel-title">WATCHLIST</div>
+      <div className="panel-title">{locale === "ru" ? "СПИСОК РЫНКОВ" : "WATCHLIST"}</div>
       {symbols.map((item, index) => (
         <button
           className={`watchrow ${symbol === item ? "chosen" : ""}`}
@@ -1089,7 +1156,7 @@ function Watchlist({
           </span>
           <span>
             <b>{item.replace("USDT", "")}</b>
-            <small>PERPETUAL</small>
+            <small>{locale === "ru" ? "БЕССРОЧНЫЙ" : "PERPETUAL"}</small>
           </span>
           <span
             className={
@@ -1103,22 +1170,22 @@ function Watchlist({
         </button>
       ))}
       <div className="regime">
-        <small>MARKET REGIME · CALCULATED</small>
+        <small>{locale === "ru" ? "РЕЖИМ РЫНКА · РАСЧЁТНЫЙ" : "MARKET REGIME · CALCULATED"}</small>
         <b>{analysis?.regime ?? "AWAITING DATA"}</b>
         <p>
           {analysis
             ? `Volume impulse ${analysis.volRatio.toFixed(2)}× · momentum ${analysis.momentum.toFixed(2)}%`
-            : "Requires validated candles and volume"}
+            : locale === "ru" ? "Нужны проверенные свечи и объём" : "Requires validated candles and volume"}
         </p>
       </div>
       <div className="levels">
-        <small>KEY LIQUIDITY · CALCULATED</small>
+        <small>{locale === "ru" ? "КЛЮЧЕВАЯ ЛИКВИДНОСТЬ · РАСЧЁТНАЯ" : "KEY LIQUIDITY · CALCULATED"}</small>
         <p>
-          <span>UPPER</span>
+          <span>{locale === "ru" ? "ВЕРХ" : "UPPER"}</span>
           <b>{analysis ? formatPrice(analysis.upper) : "—"}</b>
         </p>
         <p>
-          <span>LOWER</span>
+          <span>{locale === "ru" ? "НИЗ" : "LOWER"}</span>
           <b>{analysis ? formatPrice(analysis.lower) : "—"}</b>
         </p>
       </div>

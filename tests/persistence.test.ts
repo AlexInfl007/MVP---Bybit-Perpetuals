@@ -73,3 +73,23 @@ test("journal merge preserves immutable signal and paper history while allowing 
   assert.equal(backwards.signals[0].status, "ACTIVE", "signal lifecycle cannot move backwards");
   assert.deepEqual(mergeJournalClientRecords([{ id: "local", value: 2 }], [{ id: "remote", value: 1 }]).map((item) => item.id).sort(), ["local", "remote"]);
 });
+
+test("journal upgrades an observed signal to confirmed without losing its identity", () => {
+  const ownerId = "123e4567-e89b-42d3-a456-426614174000";
+  const observed = {
+    id: "observed-BTCUSDT-15-1000-setup", status: "FORMING", confirmationStatus: "UNCONFIRMED",
+    createdAt: 1_000, symbol: "BTCUSDT", interval: "15", price: 100, stop: 98, target: 104,
+    rejectionReasons: ["Risk account inputs are incomplete"],
+  } satisfies JournalSignal;
+  const initial = mergeJournalSnapshot(null, { signals: [observed], paperTrades: [] }, ownerId, 2_000);
+  const upgraded = mergeJournalSnapshot(initial, { signals: [{
+    ...observed, status: "CONFIRMED", confirmationStatus: "CONFIRMED", rejectionReasons: [],
+    paperTradeId: "paper-1", historicalEvidence: { trades: 42 },
+  }], paperTrades: [] }, ownerId, 3_000);
+  assert.equal(upgraded.signals.length, 1);
+  assert.equal(upgraded.signals[0].id, observed.id);
+  assert.equal(upgraded.signals[0].status, "CONFIRMED");
+  assert.equal(upgraded.signals[0].confirmationStatus, "CONFIRMED");
+  assert.deepEqual(upgraded.signals[0].rejectionReasons, []);
+  assert.equal(upgraded.signals[0].paperTradeId, "paper-1");
+});

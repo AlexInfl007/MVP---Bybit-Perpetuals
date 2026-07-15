@@ -7,7 +7,7 @@ export type JournalSignal = Record<string, unknown> & { id: string; status: stri
 export type JournalSnapshot = { version: string; ownerId: string; signals: JournalSignal[]; paperTrades: PaperTrade[]; updatedAt: number };
 
 const ownerPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const signalMutable = new Set(["status", "resolvedAt", "resolvedPrice"]);
+const signalMutable = new Set(["status", "resolvedAt", "resolvedPrice", "confirmationStatus", "rejectionReasons", "validationStatus", "validationCheckedAt", "confirmingFactors", "counterFactors", "nearestLiquidity", "targetLiquidity", "scoreComponents", "historicalEvidence", "riskDecision", "paperTradeId", "strategyLifecycleStatus", "score"]);
 const paperMutable = new Set(["status", "lastObservedAt", "fundingCoverageComplete", "exitSlippageBps", "exitFee", "fundingCost", "fundingSettlements", "grossPnl", "netPnl", "resultR", "paperVsBacktestR", "exitTime", "exitPrice"]);
 const terminalPaper = new Set<PaperTradeStatus>(["TARGET_REACHED", "STOPPED", "EXPIRED", "INVALIDATED"]);
 const terminalSignal = new Set(["TARGET_REACHED", "STOPPED", "EXPIRED", "INVALIDATED", "FILTERED", "DATA_UNAVAILABLE"]);
@@ -50,7 +50,7 @@ function mergeSignal(existing: JournalSignal, incoming: JournalSignal): JournalS
   if (terminalSignal.has(existing.status) && incoming.status !== existing.status) return existing;
   if (!terminalSignal.has(existing.status) && !signalTransitions[existing.status]?.has(incoming.status)) return existing;
   if (finite(existing.resolvedAt) && (!finite(incoming.resolvedAt) || incoming.resolvedAt < existing.resolvedAt)) return existing;
-  return { ...existing, status: incoming.status, ...(finite(incoming.resolvedAt) ? { resolvedAt: incoming.resolvedAt, resolvedPrice: incoming.resolvedPrice } : {}) };
+  return { ...existing, ...incoming, ...(finite(incoming.resolvedAt) ? { resolvedAt: incoming.resolvedAt, resolvedPrice: incoming.resolvedPrice } : {}) };
 }
 
 function fundingIsAppendOnly(existing: PaperTrade, incoming: PaperTrade) {

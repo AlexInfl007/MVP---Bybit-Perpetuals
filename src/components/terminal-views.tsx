@@ -30,13 +30,15 @@ export type SignalRecord = {
   createdAt: number;
   candleTime: number;
   status: SignalStatus;
+  confirmationStatus?: "CONFIRMED" | "UNCONFIRMED";
+  rejectionReasons?: string[];
   resolvedAt?: number;
   resolvedPrice?: number;
   reasons: string[];
   strategyVersion: string;
   parameterVersion: string;
   validationStatus: string;
-  validationCheckedAt: number;
+  validationCheckedAt?: number;
   marketRegime: MarketRegime;
   confirmationCandle: Candle;
   dataQuality: number;
@@ -45,10 +47,10 @@ export type SignalRecord = {
   nearestLiquidity: SignalLiquidityReference | null;
   targetLiquidity: SignalLiquidityReference | null;
   scoreComponents: ExplanationScoreComponent[];
-  historicalEvidence: HistoricalSignalEvidence;
-  riskDecision: RiskDecision;
-  paperTradeId: string;
-  strategyLifecycleStatus: StrategyLifecycleStatus;
+  historicalEvidence?: HistoricalSignalEvidence;
+  riskDecision?: RiskDecision;
+  paperTradeId?: string;
+  strategyLifecycleStatus?: StrategyLifecycleStatus;
 };
 
 export type RiskAccountDraft = {
@@ -89,7 +91,8 @@ type ScannerPayload = {
   rows: ScannerCandidateRow[];
 };
 
-export function ScannerView({ onOpen }: { onOpen: () => void }) {
+export function ScannerView({ onOpen, locale = "en" }: { onOpen: () => void; locale?: "en" | "ru" }) {
+  const ru = locale === "ru";
   const [payload, setPayload] = useState<ScannerPayload | null>(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -107,11 +110,11 @@ export function ScannerView({ onOpen }: { onOpen: () => void }) {
   }, [refresh]);
   return (
     <section className="feature-view">
-      <div className="view-heading"><div><small>MULTI-MARKET SCANNER · {payload?.scannerVersion ?? "LOADING"}</small><h2>Explainable opportunities</h2><p>8 Bybit USDT perpetuals × 5m / 15m / 1h. Data, closed-candle formation, MTF confirmation and setup-specific evidence are separate fail-closed states.</p></div><div><button type="button" onClick={() => setRefresh((value) => value + 1)}>REFRESH</button> <button type="button" onClick={onOpen}>OPEN CHART</button></div></div>
+      <div className="view-heading"><div><small>{ru ? "СКАНЕР РЫНКОВ" : "MULTI-MARKET SCANNER"} · {payload?.scannerVersion ?? "LOADING"}</small><h2>{ru ? "Объяснимые возможности" : "Explainable opportunities"}</h2><p>{ru ? "8 бессрочных контрактов Bybit USDT × 5м / 15м / 1ч. Данные, закрытая свеча, MTF и статистика стратегии проверяются отдельно." : "8 Bybit USDT perpetuals × 5m / 15m / 1h. Data, closed-candle formation, MTF confirmation and setup-specific evidence are separate fail-closed states."}</p></div><div><button type="button" onClick={() => setRefresh((value) => value + 1)}>{ru ? "ОБНОВИТЬ" : "REFRESH"}</button> <button type="button" onClick={onOpen}>{ru ? "ОТКРЫТЬ ГРАФИК" : "OPEN CHART"}</button></div></div>
       {error && <p className="scanner-error" role="alert">{error}</p>}
       {payload && <div className="stat-grid stat-grid-extended">{Object.entries(payload.diagnostics).map(([name, value]) => <div className="stat-card" key={name}><small>{name.replace(/([A-Z])/g, " $1").toUpperCase()}</small><b>{value}</b></div>)}</div>}
       <div className="data-table">
-        <div className="table-row table-head scanner-table-row"><span>MARKET / TF</span><span>PRICE</span><span>DATA*</span><span>REGIME*</span><span>RANGE*</span><span>SETUP / EVIDENCE*</span><span>OUTCOME*</span></div>
+        <div className="table-row table-head scanner-table-row"><span>{ru ? "РЫНОК / ТФ" : "MARKET / TF"}</span><span>{ru ? "ЦЕНА" : "PRICE"}</span><span>{ru ? "ДАННЫЕ*" : "DATA*"}</span><span>{ru ? "РЕЖИМ*" : "REGIME*"}</span><span>{ru ? "ДИАПАЗОН*" : "RANGE*"}</span><span>{ru ? "СЕТАП / ДАННЫЕ*" : "SETUP / EVIDENCE*"}</span><span>{ru ? "РЕЗУЛЬТАТ*" : "OUTCOME*"}</span></div>
         {payload?.rows.length ? payload.rows.map((row) => <div className="table-row scanner-table-row" key={`${row.symbol}:${row.interval}`} aria-label={`${row.symbol} ${row.interval} minute scanner result`}>
           <strong>{row.symbol} · {row.interval}m</strong>
           <b>{row.price !== undefined ? formatPrice(row.price) : "—"}</b>
@@ -132,26 +135,49 @@ export function ScannerView({ onOpen }: { onOpen: () => void }) {
   );
 }
 
-export function SignalsView({ records }: { records: SignalRecord[] }) {
+type SignalFilter = "ALL" | "CONFIRMED" | "UNCONFIRMED";
+type ConfirmedSignalRecord = SignalRecord & Required<Pick<SignalRecord, "historicalEvidence" | "riskDecision" | "paperTradeId" | "strategyLifecycleStatus">>;
+
+function confirmedSignal(record: SignalRecord): record is ConfirmedSignalRecord {
+  return record.confirmationStatus === "CONFIRMED" || (!record.confirmationStatus && Boolean(record.historicalEvidence && record.riskDecision));
+}
+
+export function SignalsView({ records, locale = "en" }: { records: SignalRecord[]; locale?: "en" | "ru" }) {
+  const [filter, setFilter] = useState<SignalFilter>("ALL");
+  const ru = locale === "ru";
+  const dateLocale = ru ? "ru-RU" : "en-US";
+  const confirmed = records.filter(confirmedSignal);
+  const unconfirmed = records.filter((record) => !confirmedSignal(record));
+  const visibleConfirmed = filter === "UNCONFIRMED" ? [] : confirmed;
+  const visibleUnconfirmed = filter === "CONFIRMED" ? [] : unconfirmed;
   return (
     <section className="feature-view">
-      <div className="view-heading"><div><small>SIGNAL JOURNAL</small><h2>Confirmed scenario history</h2><p>Persisted in the browser for this MVP; each record includes immutable strategy metadata and source candle.</p></div><span className="count-badge">{records.length} RECORDS</span></div>
-      <div className="signal-cards">{records.length ? records.map((record) => <article className="signal-card" key={record.id}>
-        <header><div><small>PAPER · {record.direction} · {record.signal}</small><b>{record.symbol} · {record.interval}m</b><span>{record.marketRegime} · confirmed {new Date(record.candleTime).toLocaleString("ru-RU")}{record.resolvedAt ? ` · resolved ${new Date(record.resolvedAt).toLocaleString("ru-RU")}` : ""}</span></div><strong className={record.status === "CONFIRMED" || record.status === "ACTIVE" || record.status === "TARGET_REACHED" ? "green" : "purple"}>{record.strategyLifecycleStatus} · {record.status}</strong></header>
-        <div className="signal-plan"><Metric label="ENTRY" value={formatPrice(record.price)} /><Metric label="STOP" value={formatPrice(record.stop)} /><Metric label="TARGET" value={formatPrice(record.target)} /><Metric label="RISK / REWARD" value={`${record.riskReward.toFixed(2)}R`} /><Metric label="EXPIRES" value={new Date(record.expiryTime).toLocaleString("ru-RU")} /><Metric label="DATA QUALITY" value={`${record.dataQuality}/100`} /></div>
+      <div className="view-heading"><div><small>{ru ? "ЖУРНАЛ СИГНАЛОВ" : "SIGNAL JOURNAL"}</small><h2>{ru ? "История обнаруженных сценариев" : "Detected scenario history"}</h2><p>{ru ? "Кандидат сохраняется сразу после появления и остаётся в статистике, даже если не прошёл подтверждение." : "A candidate is saved as soon as it appears and remains available for statistics even when confirmation fails."}</p></div><span className="count-badge">{records.length} {ru ? "ЗАПИСЕЙ" : "RECORDS"}</span></div>
+      <div className="signal-filters" role="group" aria-label={ru ? "Фильтр сигналов" : "Signal filter"}>
+        {(["ALL", "CONFIRMED", "UNCONFIRMED"] as const).map((value) => <button type="button" className={filter === value ? "active" : ""} aria-pressed={filter === value} onClick={() => setFilter(value)} key={value}>{value === "ALL" ? (ru ? "ВСЕ" : "ALL") : value === "CONFIRMED" ? (ru ? "ПОДТВЕРЖДЁННЫЕ" : "CONFIRMED") : (ru ? "НЕПОДТВЕРЖДЁННЫЕ" : "UNCONFIRMED")} <b>{value === "ALL" ? records.length : value === "CONFIRMED" ? confirmed.length : unconfirmed.length}</b></button>)}
+      </div>
+      <div className="signal-cards unconfirmed-signals">{visibleUnconfirmed.map((record) => <article className="signal-card signal-unconfirmed" key={record.id}>
+        <header><div><small>{ru ? "НАБЛЮДЕНИЕ" : "OBSERVED"} · {record.direction} · {record.signal}</small><b>{record.symbol} · {record.interval}m</b><span>{record.marketRegime} · {ru ? "обнаружен" : "detected"} {new Date(record.candleTime).toLocaleString(dateLocale)}</span></div><strong className="purple">{ru ? "НЕ ПОДТВЕРЖДЁН" : "UNCONFIRMED"} · {record.status}</strong></header>
+        <div className="signal-plan"><Metric label={ru ? "ВХОД" : "ENTRY"} value={formatPrice(record.price)} /><Metric label={ru ? "СТОП" : "STOP"} value={formatPrice(record.stop)} /><Metric label={ru ? "ЦЕЛЬ" : "TARGET"} value={formatPrice(record.target)} /><Metric label={ru ? "РИСК / ДОХОД" : "RISK / REWARD"} value={`${record.riskReward.toFixed(2)}R`} /><Metric label={ru ? "ИСТЕКАЕТ" : "EXPIRES"} value={new Date(record.expiryTime).toLocaleString(dateLocale)} /><Metric label={ru ? "КАЧЕСТВО ДАННЫХ" : "DATA QUALITY"} value={`${record.dataQuality}/100`} /></div>
+        <div className="signal-evidence"><div><small>{ru ? "ПОЧЕМУ НЕ ПОДТВЕРЖДЁН" : "WHY UNCONFIRMED"}</small><p className="red">{record.rejectionReasons?.join(" · ") || (ru ? "Ожидаются обязательные проверки." : "Required confirmation gates are pending.")}</p></div><div><small>{ru ? "ИСХОДНЫЙ СИГНАЛ" : "SOURCE SIGNAL"}</small><p>{record.reasons.join(" · ")}</p></div></div>
+      </article>)}</div>
+      <div className="signal-cards">{visibleConfirmed.length ? visibleConfirmed.map((record) => <article className="signal-card signal-confirmed" key={record.id}>
+        <header><div><small>{ru ? "ПОДТВЕРЖДЁН" : "CONFIRMED"} · {record.direction} · {record.signal}</small><b>{record.symbol} · {record.interval}m</b><span>{record.marketRegime} · {ru ? "подтверждён" : "confirmed"} {new Date(record.candleTime).toLocaleString(dateLocale)}{record.resolvedAt ? ` · ${ru ? "завершён" : "resolved"} ${new Date(record.resolvedAt).toLocaleString(dateLocale)}` : ""}</span></div><strong className={record.status === "CONFIRMED" || record.status === "ACTIVE" || record.status === "TARGET_REACHED" ? "green" : "purple"}>{record.strategyLifecycleStatus} · {record.status}</strong></header>
+        <div className="signal-plan"><Metric label={ru ? "ВХОД" : "ENTRY"} value={formatPrice(record.price)} /><Metric label={ru ? "СТОП" : "STOP"} value={formatPrice(record.stop)} /><Metric label={ru ? "ЦЕЛЬ" : "TARGET"} value={formatPrice(record.target)} /><Metric label={ru ? "РИСК / ДОХОД" : "RISK / REWARD"} value={`${record.riskReward.toFixed(2)}R`} /><Metric label={ru ? "ИСТЕКАЕТ" : "EXPIRES"} value={new Date(record.expiryTime).toLocaleString(dateLocale)} /><Metric label={ru ? "КАЧЕСТВО ДАННЫХ" : "DATA QUALITY"} value={`${record.dataQuality}/100`} /></div>
         <div className="signal-evidence"><div><small>CONFIRMATION / INVALIDATION</small><p>{record.confirmingFactors.join(" · ")}</p><p className="red">{record.counterFactors.join(" · ") || "No material counter-factor at confirmation"}</p><p>{record.invalidationCondition}</p></div><div><small>LIQUIDITY REFERENCES</small><p>Nearest: {formatLiquidity(record.nearestLiquidity)}</p><p>Target: {formatLiquidity(record.targetLiquidity)}</p></div></div>
         <div className="signal-plan historical"><Metric label="MONETARY RISK" value={record.riskDecision.calculations.monetaryRisk.toFixed(2)} /><Metric label="POSITION SIZE" value={record.riskDecision.calculations.positionSize.toFixed(6)} /><Metric label="MARGIN" value={record.riskDecision.calculations.marginRequired.toFixed(2)} /><Metric label="NET R/R" value={`${record.riskDecision.calculations.netRiskReward.toFixed(2)}R`} /><Metric label="LIQUIDATION" value={formatPrice(record.riskDecision.calculations.liquidationPrice)} /><Metric label="TOTAL OPEN RISK" value={`${record.riskDecision.calculations.totalOpenRiskPercent.toFixed(2)}%`} /></div>
         <div className="signal-plan historical"><Metric label="OOS SAMPLE" value={String(record.historicalEvidence.untouchedTest.trades)} /><Metric label="OOS EXPECTANCY" value={`${record.historicalEvidence.untouchedTest.expectancyR.toFixed(3)}R`} /><Metric label="PROFIT FACTOR" value={record.historicalEvidence.untouchedTest.profitFactor.toFixed(2)} /><Metric label="MAX DRAWDOWN" value={`${record.historicalEvidence.untouchedTest.maxDrawdownR.toFixed(2)}R`} /><Metric label="95% CI" value={`${record.historicalEvidence.untouchedTest.expectancyCiLow.toFixed(2)}…${record.historicalEvidence.untouchedTest.expectancyCiHigh.toFixed(2)}R`} /><Metric label="LAST BACKTEST" value={new Date(record.historicalEvidence.calculatedAt).toLocaleString("ru-RU")} /></div>
         <details><summary>Immutable evidence snapshot</summary><p>Paper trade {record.paperTradeId}. Confirmation OHLCV: O {formatPrice(record.confirmationCandle.o)} H {formatPrice(record.confirmationCandle.h)} L {formatPrice(record.confirmationCandle.l)} C {formatPrice(record.confirmationCandle.c)} V {record.confirmationCandle.v.toLocaleString()}</p><p>Train {record.historicalEvidence.train.trades} / {record.historicalEvidence.train.expectancyR.toFixed(2)}R · Validation {record.historicalEvidence.validation.trades} / {record.historicalEvidence.validation.expectancyR.toFixed(2)}R · Test {record.historicalEvidence.untouchedTest.trades} / {record.historicalEvidence.untouchedTest.expectancyR.toFixed(2)}R · Average planned R/R {record.historicalEvidence.averageRiskReward.toFixed(2)}R</p><p>Directions: {formatBreakdown(record.historicalEvidence.byDirection)} · Regimes: {formatBreakdown(record.historicalEvidence.byRegime)} · Setups: {formatBreakdown(record.historicalEvidence.bySetup)}</p><p>Score: {record.score}/100 · {record.scoreComponents.map((component) => `${component.component} ${component.score.toFixed(0)}`).join(" · ")}</p><p>Costs per side: {record.historicalEvidence.assumptions.feeBpsPerSide} bps fee + {record.historicalEvidence.assumptions.slippageBpsPerSide} bps slippage + {record.historicalEvidence.assumptions.spreadBpsPerSide} bps spread. Funding included: {String(record.historicalEvidence.assumptions.fundingIncluded)}.</p><p>Strategy v{record.strategyVersion} · parameters {record.parameterVersion} · validation {record.validationStatus}</p></details>
-      </article>) : <EmptyState text="No scenario has passed every quality gate on a closed candle." />}</div>
+      </article>) : !visibleUnconfirmed.length ? <EmptyState text={ru ? "В выбранной категории сигналов пока нет." : "There are no signals in the selected category yet."} /> : null}</div>
     </section>
   );
 }
 
-export function PaperTradingView({ trades, lifecycle, degradation, qualification, persistence }: { trades: PaperTrade[]; lifecycle: StrategyLifecycleDecision | null; degradation: DegradationReport | null; qualification: PaperQualification | null; persistence: JournalSyncState }) {
+export function PaperTradingView({ trades, lifecycle, degradation, qualification, persistence, locale = "en" }: { trades: PaperTrade[]; lifecycle: StrategyLifecycleDecision | null; degradation: DegradationReport | null; qualification: PaperQualification | null; persistence: JournalSyncState; locale?: "en" | "ru" }) {
   const metrics = degradation?.metrics;
+  const ru = locale === "ru";
   return <section className="feature-view">
-    <div className="view-heading"><div><small>PAPER TRADING / DEGRADATION</small><h2>Observed execution lifecycle</h2><p>Real public bid/ask observations, immutable plans, fees, funding and paper-vs-OOS differences. No orders are sent.</p></div><span className={`verdict verdict-${lifecycle?.status === "LIMITED_LIVE" ? "pass" : lifecycle?.status === "PAUSED" || lifecycle?.status === "PAPER_FAILED" ? "reject" : "fail"}`}>{lifecycle?.status ?? "NO ACTIVE SETUP"}</span></div>
+    <div className="view-heading"><div><small>{ru ? "СИМУЛЯЦИЯ / ДЕГРАДАЦИЯ" : "PAPER TRADING / DEGRADATION"}</small><h2>{ru ? "Наблюдаемый жизненный цикл исполнения" : "Observed execution lifecycle"}</h2><p>{ru ? "Реальные публичные bid/ask, неизменяемые планы, комиссии и фандинг. Ордера не отправляются." : "Real public bid/ask observations, immutable plans, fees, funding and paper-vs-OOS differences. No orders are sent."}</p></div><span className={`verdict verdict-${lifecycle?.status === "LIMITED_LIVE" ? "pass" : lifecycle?.status === "PAUSED" || lifecycle?.status === "PAPER_FAILED" ? "reject" : "fail"}`}>{lifecycle?.status ?? (ru ? "НЕТ АКТИВНОГО СЕТАПА" : "NO ACTIVE SETUP")}</span></div>
     <div className="stat-grid stat-grid-extended"><div className="stat-card"><small>PAPER SIGNALS</small><b>{metrics?.signals ?? trades.length}</b></div><div className="stat-card"><small>COMPLETED</small><b>{metrics?.completedTrades ?? trades.filter((trade) => trade.status !== "OPEN").length}</b></div><div className="stat-card"><small>ROLLING EXPECTANCY</small><b>{degradation ? `${degradation.rolling.expectancyR.toFixed(3)}R` : "—"}</b></div><div className="stat-card"><small>ROLLING PF</small><b>{degradation ? formatFinite(degradation.rolling.profitFactor) : "—"}</b></div><div className="stat-card"><small>ROLLING WIN RATE</small><b>{degradation ? `${(degradation.rolling.winRate * 100).toFixed(1)}%` : "—"}</b></div><div className="stat-card"><small>ROLLING DRAWDOWN</small><b>{degradation ? `${degradation.rolling.maxDrawdownR.toFixed(2)}R` : "—"}</b></div><div className="stat-card"><small>ROLLING SLIPPAGE</small><b>{degradation ? `${degradation.rolling.averageSlippageBps.toFixed(2)} bps` : "—"}</b></div><div className="stat-card"><small>SIGNAL FREQUENCY</small><b>{metrics ? `${metrics.signalFrequencyPerDay.toFixed(2)}/day` : "—"}</b></div><div className="stat-card"><small>PAPER VS OOS</small><b>{metrics ? `${metrics.paperVsBacktestR.toFixed(3)}R` : "—"}</b></div><div className="stat-card"><small>FEATURE DRIFT</small><b>{degradation?.featureDriftScore === null || !degradation ? "INSUFFICIENT SAMPLE" : degradation.featureDriftScore.toFixed(3)}</b></div><div className="stat-card"><small>REGIME COVERAGE</small><b>{degradation ? degradation.regimeCovered ? "COVERED" : "UNCOVERED" : "—"}</b></div><div className="stat-card"><small>MONITOR STATUS</small><b>{degradation?.status ?? "NO EVIDENCE"}</b></div></div>
     <p aria-live="polite" className={`method-note ${persistence.status === "error" || persistence.status === "local-only" ? "red" : ""}`}>Persistence: {persistence.status.toUpperCase()} · {persistence.backend} · {persistence.message}{persistence.lastSyncedAt ? ` · ${new Date(persistence.lastSyncedAt).toLocaleString("ru-RU")}` : ""}</p>
     {lifecycle?.reasons.length ? <p className="method-note">Lifecycle: {lifecycle.reasons.join(" · ")}</p> : null}
@@ -164,7 +190,8 @@ export function PaperTradingView({ trades, lifecycle, degradation, qualification
 
 function formatFinite(value: number) { return Number.isFinite(value) ? value.toFixed(2) : "∞"; }
 
-export function RiskView({ draft, onChange, decision }: { draft: RiskAccountDraft; onChange: (field: keyof RiskAccountDraft, value: string) => void; decision: RiskDecision | null }) {
+export function RiskView({ draft, onChange, decision, locale = "en" }: { draft: RiskAccountDraft; onChange: (field: keyof RiskAccountDraft, value: string) => void; decision: RiskDecision | null; locale?: "en" | "ru" }) {
+  const ru = locale === "ru";
   const fields: Array<{ key: keyof RiskAccountDraft; label: string; placeholder: string; step?: string }> = [
     { key: "equity", label: "CURRENT EQUITY", placeholder: "real account value", step: "0.01" },
     { key: "peakEquity", label: "PEAK EQUITY", placeholder: "peak account value", step: "0.01" },
@@ -177,7 +204,7 @@ export function RiskView({ draft, onChange, decision }: { draft: RiskAccountDraf
     { key: "observedSlippageBps", label: "OBSERVED SLIPPAGE BPS", placeholder: "measured execution", step: "0.01" },
   ];
   return <section className="feature-view">
-    <div className="view-heading"><div><small>INDEPENDENT RISK ENGINE</small><h2>Real account risk snapshot</h2><p>No default capital is invented. Complete the current account snapshot; browser paper positions are included, while external positions must be supplied through the risk API.</p></div><span className={`verdict verdict-${decision?.allowed ? "pass" : "reject"}`}>{decision?.status ?? "INPUT REQUIRED"}</span></div>
+    <div className="view-heading"><div><small>{ru ? "НЕЗАВИСИМЫЙ РИСК-МОДУЛЬ" : "INDEPENDENT RISK ENGINE"}</small><h2>{ru ? "Снимок риска реального счёта" : "Real account risk snapshot"}</h2><p>{ru ? "Введите актуальные данные счёта. Симулируемые позиции браузера включены; внешние позиции передаются через risk API." : "No default capital is invented. Complete the current account snapshot; browser paper positions are included, while external positions must be supplied through the risk API."}</p></div><span className={`verdict verdict-${decision?.allowed ? "pass" : "reject"}`}>{decision?.status ?? (ru ? "НУЖНЫ ДАННЫЕ" : "INPUT REQUIRED")}</span></div>
     <div className="risk-form">{fields.map((field) => <label key={field.key}><small>{field.label}</small><input type="number" inputMode="decimal" step={field.step ?? "any"} value={draft[field.key]} placeholder={field.placeholder} onChange={(event) => onChange(field.key, event.target.value)} /></label>)}<label><small>LAST LOSS TIME</small><input type="datetime-local" value={draft.lastLossAt} onChange={(event) => onChange("lastLossAt", event.target.value)} /></label></div>
     {decision ? <><div className="signal-plan historical"><Metric label="MONETARY RISK" value={decision.calculations.monetaryRisk.toFixed(2)} /><Metric label="POSITION SIZE" value={decision.calculations.positionSize.toFixed(6)} /><Metric label="NOTIONAL" value={decision.calculations.positionNotional.toFixed(2)} /><Metric label="NET PROFIT / LOSS" value={`${decision.calculations.expectedNetProfit.toFixed(2)} / -${decision.calculations.expectedNetLoss.toFixed(2)}`} /><Metric label="TOTAL EXPOSURE" value={`${decision.calculations.totalOpenExposurePercent.toFixed(2)}%`} /><Metric label="ACCOUNT DD" value={`${decision.calculations.accountDrawdownPercent.toFixed(2)}%`} /></div><div className="diagnostic-list">{decision.gates.map((gate) => <DiagnosticRow key={gate.gate} item={{ stage: gate.gate, passed: gate.passed, reason: gate.reason }} />)}</div></> : <EmptyState text="Risk remains blocked until every real account field and an executable candidate are available." />}
     <p className="method-note">This calculator does not place orders. Leverage changes margin and liquidation distance, never the allowed monetary risk.</p>
@@ -188,18 +215,20 @@ function Metric({ label, value }: { label: string; value: string }) { return <di
 function formatLiquidity(level: SignalLiquidityReference | null) { return level ? `${level.type} ${formatPrice(level.price)} · ${level.timeframe}m · ${level.status}` : "unavailable"; }
 function formatBreakdown(groups: Record<string, MetricEvidence>) { const entries = Object.entries(groups); return entries.length ? entries.map(([name, metric]) => `${name} ${metric.trades}/${metric.expectancyR.toFixed(2)}R`).join(", ") : "none"; }
 
-export function DiagnosticsView({ analysis }: { analysis: Analysis | null }) {
+export function DiagnosticsView({ analysis, locale = "en" }: { analysis: Analysis | null; locale?: "en" | "ru" }) {
+  const ru = locale === "ru";
   const stages = analysis?.diagnostics ?? [];
   return (
     <section className="feature-view">
-      <div className="view-heading"><div><small>CANDIDATE PIPELINE</small><h2>Why a scenario passed or failed</h2><p>Every gate is explicit. Thresholds are versioned and are not lowered to manufacture signals.</p></div><span className="count-badge">v{STRATEGY.version}</span></div>
+      <div className="view-heading"><div><small>{ru ? "КОНВЕЙЕР КАНДИДАТА" : "CANDIDATE PIPELINE"}</small><h2>{ru ? "Почему сценарий прошёл или не прошёл" : "Why a scenario passed or failed"}</h2><p>{ru ? "Каждая проверка явная. Версионируемые пороги не снижаются ради увеличения числа сигналов." : "Every gate is explicit. Thresholds are versioned and are not lowered to manufacture signals."}</p></div><span className="count-badge">v{STRATEGY.version}</span></div>
       <div className="diagnostic-list">{stages.length ? stages.map((stage) => <DiagnosticRow key={stage.stage} item={stage} />) : <EmptyState text="Diagnostics require enough closed candles." />}</div>
       {analysis?.candidate && <div className="diagnostic-summary"><div><small>ENTRY</small><b>{formatPrice(analysis.candidate.entry)}</b></div><div><small>STOP</small><b>{formatPrice(analysis.candidate.stop)}</b></div><div><small>TARGET</small><b>{formatPrice(analysis.candidate.target)}</b></div><div><small>R/R</small><b>{analysis.candidate.riskReward.toFixed(2)}R</b></div></div>}
     </section>
   );
 }
 
-export function DataHealthView({ market, streamStatus }: { market: Market | null; streamStatus: StreamStatus }) {
+export function DataHealthView({ market, streamStatus, locale = "en" }: { market: Market | null; streamStatus: StreamStatus; locale?: "en" | "ru" }) {
+  const ru = locale === "ru";
   const [now, setNow] = useState(0);
   const [cacheHealth, setCacheHealth] = useState<CacheHealthSnapshot | null>(null);
   const marketSymbol = market?.symbol;
@@ -223,7 +252,7 @@ export function DataHealthView({ market, streamStatus }: { market: Market | null
   const derived = deriveDataHealthRows(market, streamStatus, now, activeCacheHealth);
   return (
     <section className="feature-view">
-      <div className="view-heading"><div><small>DATA HEALTH</small><h2>Bybit source freshness</h2><p>Critical candle or ticker failures pause new scenarios; optional sources degrade gracefully.</p></div><span className={`verdict verdict-${market?.status === "live" ? "pass" : "reject"}`}>{market?.status?.toUpperCase() ?? "LOADING"}</span></div>
+      <div className="view-heading"><div><small>{ru ? "СОСТОЯНИЕ ДАННЫХ" : "DATA HEALTH"}</small><h2>{ru ? "Актуальность источников Bybit" : "Bybit source freshness"}</h2><p>{ru ? "Сбой свечей или тикера приостанавливает новые сценарии; необязательные источники корректно деградируют." : "Critical candle or ticker failures pause new scenarios; optional sources degrade gracefully."}</p></div><span className={`verdict verdict-${market?.status === "live" ? "pass" : "reject"}`}>{market?.status?.toUpperCase() ?? (ru ? "ЗАГРУЗКА" : "LOADING")}</span></div>
       <div className="health-grid">{entries.length ? entries.map(([name, item]) => {
         const sourceTimestamp = market ? getMarketSourceTimestamp(market, name) : null;
         const freshness = sourceTimestamp ? formatAge(now - sourceTimestamp) : item.updatedAt ? formatAge(now - item.updatedAt) : "unknown";
