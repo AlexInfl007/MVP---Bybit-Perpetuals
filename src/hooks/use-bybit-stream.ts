@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useEffectEvent, useState } from "react";
-import { parseBybitStreamMessage, type StreamEvent } from "@/lib/bybit-stream";
+import { BybitOrderBook, parseBybitStreamMessage, type StreamEvent } from "@/lib/bybit-stream";
 import { OrderFlowEngine, type OrderFlowBar } from "@/lib/order-flow-engine";
 import { INTERVAL_MS, isSupportedInterval } from "@/lib/strategy-config";
+import { DEFAULT_WHALE_SETTINGS, WhaleTrackerEngine, type WhaleTrackerSettings, type WhaleTrackerSnapshot } from "@/lib/whale-tracker-engine";
 
 export type StreamStatus =
   | "connecting"
@@ -12,14 +13,6 @@ export type StreamStatus =
   | "stale"
   | "error";
 export type { StreamEvent } from "@/lib/bybit-stream";
-
-type BookSide = Map<string, string>;
-function applyBook(side: BookSide, updates: string[][]) {
-  for (const [price, size] of updates) {
-    if (+size === 0) side.delete(price);
-    else side.set(price, size);
-  }
-}
 
 export function useBybitStream(
   symbol: string,
@@ -33,6 +26,7 @@ export function useBybitStream(
     lastMessageAt: number | null;
   }>({ key: "", status: "connecting", lastMessageAt: null });
   const [orderFlow, setOrderFlow] = useState<{ key: string; bars: OrderFlowBar[] }>({ key: "", bars: [] });
+  const [whaleTracker, setWhaleTracker] = useState<{ key: string; snapshot: WhaleTrackerSnapshot | null }>({ key: "", snapshot: null });
   const emitEvent = useEffectEvent(onEvent);
 
   useEffect(() => {
@@ -45,11 +39,15 @@ export function useBybitStream(
     let latestMessage = 0;
     let lastUiStatus = 0;
     let flushTimer: number | null = null;
-    let lastUpdateId = -1, lastSequence = -1;
-    let synchronized = false;
+    const orderBook = new BybitOrderBook();
     const intervalMs = isSupportedInterval(interval) ? INTERVAL_MS[interval] : 60_000;
     const savedMode = window.localStorage.getItem("axiom-flow:aofp-mode:v1");
     let engine = new OrderFlowEngine(symbol, intervalMs, savedMode === "auto" || savedMode === "conservative" || savedMode === "aggressive" ? savedMode : "balanced");
+    const readWhaleSettings = (): WhaleTrackerSettings => {
+      try { return { ...DEFAULT_WHALE_SETTINGS, ...JSON.parse(window.localStorage.getItem("axiom-flow:whale-tracker:v1") || "{}") }; }
+      catch { return { ...DEFAULT_WHALE_SETTINGS }; }
+    };
+    const whaleEngine = new WhaleTrackerEngine(symbol, interval, readWhaleSettings());
     let pendingBook: StreamEvent | null = null;
     let previousOpenInterest: number | null = null;
     const settingsListener = () => {
@@ -58,8 +56,8 @@ export function useBybitStream(
       setOrderFlow({ key: connectionKey, bars: [] });
     };
     window.addEventListener("axiom-flow:aofp-settings", settingsListener);
-    const bids: BookSide = new Map(),
-      asks: BookSide = new Map();
+    const whaleSettingsListener = () => whaleEngine.updateSettings(readWhaleSettings());
+    window.addEventListener("axiom-flow:whale-settings", whaleSettingsListener);
     const updateStatus = (
       status: StreamStatus,
       messageAt: number | null = null,
@@ -108,25 +106,13 @@ export function useBybitStream(
         const parsed = parseBybitStreamMessage(payload, symbol, interval, receivedAt);
         if (!parsed) return;
         if (parsed.type === "orderbook-update") {
-          if (parsed.snapshot || parsed.updateId === 1) {
-            bids.clear();
-            asks.clear();
-            synchronized = true;
-          } else if (!synchronized || parsed.updateId <= lastUpdateId || parsed.sequence < lastSequence || parsed.updateId > lastUpdateId + 1) {
-            synchronized = false;
+          const nextBook = orderBook.apply(parsed);
+          if (nextBook.status === "gap") {
+            whaleEngine.markSequenceGap();
             socket?.close(4001, "orderbook sequence gap");
             return;
           }
-          lastUpdateId = parsed.updateId;
-          lastSequence = parsed.sequence;
-          applyBook(bids, parsed.bids);
-          applyBook(asks, parsed.asks);
-          const sortedBids = [...bids.entries()]
-            .sort((a, b) => +b[0] - +a[0])
-            .slice(0, 50);
-          const sortedAsks = [...asks.entries()]
-            .sort((a, b) => +a[0] - +b[0])
-            .slice(0, 50);
+          const sortedBids = nextBook.bids, sortedAsks = nextBook.asks;
           pendingBook = {
             type: "orderbook",
             symbol,
@@ -135,13 +121,23 @@ export function useBybitStream(
             asks: sortedAsks,
             receivedAt,
           };
-          engine.ingestBook({ timestamp: receivedAt, bids: sortedBids.map(([p, q]) => [+p, +q]), asks: sortedAsks.map(([p, q]) => [+p, +q]), updateId: parsed.updateId, sequence: parsed.sequence, engineTimestamp: parsed.engineTimestamp });
+          const bookSample = { timestamp: receivedAt, bids: sortedBids.map(([p, q]) => [+p, +q] as [number, number]), asks: sortedAsks.map(([p, q]) => [+p, +q] as [number, number]), updateId: parsed.updateId, sequence: parsed.sequence, engineTimestamp: parsed.engineTimestamp };
+          engine.ingestBook(bookSample);
+          whaleEngine.ingestBook(bookSample);
         } else if (parsed.type === "public-trade") {
-          for (const item of parsed.items) engine.ingestTrade({ id: item.id, symbol, timestamp: +item.time, price: +item.price, size: +item.size, side: item.side, sequence: item.sequence }, receivedAt);
+          for (const item of parsed.items) {
+            const trade = { id: item.id, symbol, timestamp: +item.time, price: +item.price, size: +item.size, side: item.side, sequence: item.sequence };
+            engine.ingestTrade(trade, receivedAt);
+            whaleEngine.ingestTrade({ ...trade, notional: item.notional, blockTrade: item.blockTrade }, receivedAt);
+          }
         } else {
-          if (parsed.type === "liquidation") for (const item of parsed.items) engine.ingestLiquidation(item.side as "Buy" | "Sell", +item.size, +item.time);
+          if (parsed.type === "liquidation") for (const item of parsed.items) {
+            engine.ingestLiquidation(item.side as "Buy" | "Sell", +item.size, +item.time);
+            whaleEngine.ingestLiquidation(item.side as "Buy" | "Sell", +item.size * +item.price, +item.time);
+          }
           if (parsed.type === "ticker" && parsed.data.openInterest) {
             engine.ingestOpenInterest(+parsed.data.openInterest, previousOpenInterest, receivedAt);
+            whaleEngine.ingestOpenInterest(+parsed.data.openInterest, receivedAt);
             previousOpenInterest = +parsed.data.openInterest;
           }
           emitEvent(parsed);
@@ -149,7 +145,9 @@ export function useBybitStream(
         if (flushTimer === null) flushTimer = window.setTimeout(() => {
           flushTimer = null;
           if (pendingBook) { emitEvent(pendingBook); pendingBook = null; }
-          setOrderFlow({ key: connectionKey, bars: engine.snapshot() });
+          const bars = engine.snapshot();
+          setOrderFlow({ key: connectionKey, bars });
+          setWhaleTracker({ key: connectionKey, snapshot: whaleEngine.update(bars.at(-1) ?? null) });
         }, 250);
       };
       socket.onerror = () => updateStatus("error");
@@ -176,6 +174,7 @@ export function useBybitStream(
       if (staleTimer !== null) window.clearInterval(staleTimer);
       if (flushTimer !== null) window.clearTimeout(flushTimer);
       window.removeEventListener("axiom-flow:aofp-settings", settingsListener);
+      window.removeEventListener("axiom-flow:whale-settings", whaleSettingsListener);
       if (socket) {
         socket.onclose = null;
         socket.close();
@@ -184,6 +183,6 @@ export function useBybitStream(
   }, [symbol, interval, connectionKey]);
 
   return state.key === connectionKey
-    ? { status: state.status, lastMessageAt: state.lastMessageAt, orderFlowBars: orderFlow.key === connectionKey ? orderFlow.bars : [] }
-    : { status: "connecting" as const, lastMessageAt: null, orderFlowBars: [] as OrderFlowBar[] };
+    ? { status: state.status, lastMessageAt: state.lastMessageAt, orderFlowBars: orderFlow.key === connectionKey ? orderFlow.bars : [], whaleTracker: whaleTracker.key === connectionKey ? whaleTracker.snapshot : null }
+    : { status: "connecting" as const, lastMessageAt: null, orderFlowBars: [] as OrderFlowBar[], whaleTracker: null as WhaleTrackerSnapshot | null };
 }

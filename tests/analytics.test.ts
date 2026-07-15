@@ -120,7 +120,7 @@ test("WebSocket parser rejects cross-symbol and malformed payloads", () => {
 test("WebSocket parser preserves taker-side public trades and order-book sequencing", () => {
   const trade = parseBybitStreamMessage({ topic: "publicTrade.BTCUSDT", data: [{ T: step, s: "BTCUSDT", S: "Buy", v: "2.5", p: "101", i: "trade-1", seq: 77 }] }, "BTCUSDT", "15", step + 20);
   assert.equal(trade?.type, "public-trade");
-  assert.deepEqual(trade?.type === "public-trade" ? trade.items[0] : null, { id: "trade-1", price: "101", size: "2.5", side: "Buy", time: String(step), sequence: 77 });
+  assert.deepEqual(trade?.type === "public-trade" ? trade.items[0] : null, { id: "trade-1", price: "101", size: "2.5", notional: 252.5, side: "Buy", time: String(step), sequence: 77, blockTrade: false });
   const book = parseBybitStreamMessage({ topic: "orderbook.50.BTCUSDT", type: "snapshot", cts: step - 5, data: { u: 10, seq: 20, b: [["100", "4"]], a: [["101", "3"]] } }, "BTCUSDT", "15", step);
   assert.equal(book?.type, "orderbook-update");
   assert.equal(book?.type === "orderbook-update" ? book.updateId : null, 10);

@@ -22,15 +22,16 @@ import {
 import type { Analysis, Candle, Market } from "@/lib/market";
 import { compact, formatPrice } from "@/lib/market";
 import { buildCandleDecisionSnapshot } from "@/lib/candle-decision";
-import { buildChartAnnotationMarkers } from "@/lib/chart-annotations";
+import { alignMarkerTime, buildChartAnnotationMarkers } from "@/lib/chart-annotations";
 import type { LiquidityLevel } from "@/lib/liquidity-analysis";
 import { detectMarketStructure } from "@/lib/market-explanation";
 import type { SignalRecord } from "@/components/terminal-views";
 import { DATA_WINDOWS, INTERVAL_MS, type SupportedInterval } from "@/lib/strategy-config";
 import type { HistoricalSignalOpportunity } from "@/lib/historical-signals";
 import type { OrderFlowBar, OrderFlowMode } from "@/lib/order-flow-engine";
+import type { TrackedWhalePosition, WhaleTrackerSettings, WhaleTrackerSnapshot } from "@/lib/whale-tracker-engine";
 
-type LayerKey = "signals" | "liquidity" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow";
+type LayerKey = "signals" | "liquidity" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker";
 const layerLabels: Record<LayerKey, string> = {
   signals: "Signals",
   liquidity: "Estimated liquidity",
@@ -41,6 +42,7 @@ const layerLabels: Record<LayerKey, string> = {
   structure: "Market structure",
   higherTimeframes: "Higher TF levels",
   orderFlow: "ORDER FLOW PRESSURE",
+  whaleTracker: "WHALE TRACKER",
 };
 const defaultLayers: Record<LayerKey, boolean> = {
   signals: true,
@@ -52,6 +54,7 @@ const defaultLayers: Record<LayerKey, boolean> = {
   structure: true,
   higherTimeframes: true,
   orderFlow: true,
+  whaleTracker: true,
 };
 
 type HistoryPayload = {
@@ -72,6 +75,8 @@ type MarketChartProps = {
   signals: SignalRecord[];
   historicalSignals: HistoricalSignalOpportunity[];
   orderFlowBars: OrderFlowBar[];
+  whaleTracker: WhaleTrackerSnapshot | null;
+  whaleSettings: WhaleTrackerSettings;
 };
 
 const chartCandle = (item: Candle): CandlestickData<Time> => ({
@@ -88,7 +93,7 @@ const volumeBar = (item: Candle): HistogramData<Time> => ({
   color: item.c >= item.o ? "rgba(19,217,155,.35)" : "rgba(244,91,119,.35)",
 });
 
-export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals, historicalSignals, orderFlowBars }: MarketChartProps) {
+export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals, historicalSignals, orderFlowBars, whaleTracker, whaleSettings }: MarketChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -167,6 +172,10 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     return buildCandleDecisionSnapshot(candles, index, interval, market);
   }, [candles, inspectedTimestamp, interval, market]);
   const structureEvents = useMemo(() => detectMarketStructure(candles).slice(-18), [candles]);
+  const whalePosition = useMemo<TrackedWhalePosition | null>(() => {
+    const positions = [whaleTracker?.long, whaleTracker?.short].filter((item): item is TrackedWhalePosition => Boolean(item));
+    return positions.sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
+  }, [whaleTracker]);
   const inspectedSignals = useMemo(() => {
     if (inspectedTimestamp === null) return [];
     return signals.filter((signal) =>
@@ -364,6 +373,15 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         series.createPriceLine({ price, title, color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true })
       )));
     }
+    if (layers.whaleTracker && whaleSettings.enabled && whalePosition) {
+      if (whaleSettings.showWhaleVwap) priceLinesRef.current.push(series.createPriceLine({ price: whalePosition.whaleVwap, title: "WHALE VWAP", color: "#f4c95d", lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true }));
+      if (whaleSettings.showEntryZone) priceLinesRef.current.push(
+        series.createPriceLine({ price: whalePosition.entryLow, title: "AWT ENTRY LOW", color: "#b28aff", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }),
+        series.createPriceLine({ price: whalePosition.entryHigh, title: "AWT ENTRY HIGH", color: "#b28aff", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }),
+      );
+      if (whaleSettings.showDefense) priceLinesRef.current.push(...whalePosition.defenseLevels.slice(-4).map((price) => series.createPriceLine({ price, title: "AWT DEFENSE", color: "#56d7c2", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true })));
+      if (whaleSettings.showInvalidation && whalePosition.invalidationLevel) priceLinesRef.current.push(series.createPriceLine({ price: whalePosition.invalidationLevel, title: "AWT INVALIDATION", color: "#f05a78", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }));
+    }
     const markers = buildChartAnnotationMarkers({
       candles,
       candidate: layers.signals ? analysis?.candidate ?? null : null,
@@ -377,8 +395,21 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       showFundingMarkers: layers.funding,
       showLiquidationMarkers: layers.liquidity,
     }).map((marker) => ({ ...marker, time: Math.floor(marker.time / 1_000) as UTCTimestamp }));
+    if (layers.whaleTracker && whaleSettings.enabled && whaleTracker) {
+      for (const event of whaleTracker.events.slice(-40)) {
+        const visible = event.state === "ENTRY_DETECTED" ? whaleSettings.showEntries
+          : event.state === "ADDING" ? whaleSettings.showAdding
+            : event.state === "DEFENDING" ? whaleSettings.showDefense
+              : event.state === "PARTIAL_EXIT" ? whaleSettings.showPartialExits
+                : ["EXIT_DETECTED", "FAILED", "POSSIBLE_FORCED_EXIT", "LOST_TRACK"].includes(event.state) ? whaleSettings.showExits : false;
+        if (!visible) continue;
+        const bullish = event.direction === "LONG", exit = ["PARTIAL_EXIT", "EXIT_DETECTED", "FAILED", "POSSIBLE_FORCED_EXIT", "LOST_TRACK"].includes(event.state);
+        markers.push({ time: Math.floor(alignMarkerTime(candles, event.timestamp) / 1_000) as UTCTimestamp, position: (exit ? bullish ? "aboveBar" : "belowBar" : bullish ? "belowBar" : "aboveBar") as "aboveBar" | "belowBar", color: event.state === "FAILED" || event.state === "POSSIBLE_FORCED_EXIT" ? "#f05a78" : event.state === "DEFENDING" ? "#56d7c2" : event.state === "ADDING" ? "#f4c95d" : bullish ? "#17d89b" : "#f05a78", shape: exit ? "square" : bullish ? "arrowUp" : "arrowDown", text: event.state === "ENTRY_DETECTED" ? `${event.direction} ENTRY` : event.state.replace("POSSIBLE_", "").replace("_DETECTED", "").replaceAll("_", " ") });
+      }
+      markers.sort((a, b) => Number(a.time) - Number(b.time));
+    }
     markersRef.current?.setMarkers(markers);
-  }, [analysis, candles, historicalSignals, interval, layers, levels, market, signals, structureEvents, symbol]);
+  }, [analysis, candles, historicalSignals, interval, layers, levels, market, signals, structureEvents, symbol, whalePosition, whaleSettings, whaleTracker]);
 
   useEffect(() => {
     if (!liveCandle || !candleSeriesRef.current || !volumeSeriesRef.current) return;

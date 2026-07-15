@@ -12,6 +12,7 @@ import {
 } from "@/components/terminal-views";
 import { AdvancedBacktestView } from "@/components/advanced-backtest-view";
 import { MarketChart } from "@/components/market-chart";
+import { WhaleTrackerPanel } from "@/components/whale-tracker-panel";
 import { MultiTimeframePanel } from "@/components/multi-timeframe-panel";
 import { WhyPriceMoving } from "@/components/why-price-moving";
 import type { AdvancedBacktestResult, BacktestMetrics } from "@/lib/backtest-engine";
@@ -45,6 +46,7 @@ import { deriveStrategyLifecycle } from "@/lib/strategy-lifecycle";
 import { journalSyncState, loadServerJournal, mergeJournalClientRecords, saveServerJournal, type JournalSyncState } from "@/lib/journal-client";
 import { evaluateLiveProfitabilityFilter } from "@/lib/profitability-filter";
 import { collectHistoricalSignalOpportunities } from "@/lib/historical-signals";
+import { DEFAULT_WHALE_SETTINGS, type WhaleTrackerSettings } from "@/lib/whale-tracker-engine";
 
 const tabs = ["Terminal", "Scanner", "Signals", "Paper", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
 const timeframes = [
@@ -266,6 +268,16 @@ export default function Terminal() {
       Record<string, AdvancedBacktestResult["verdict"]>
     >({}),
     [profitability, setProfitability] = useState<Record<string, ValidationPayload>>({});
+  const [whaleSettings, setWhaleSettings] = useState<WhaleTrackerSettings>(() => {
+    if (typeof window === "undefined") return { ...DEFAULT_WHALE_SETTINGS };
+    try { return { ...DEFAULT_WHALE_SETTINGS, ...JSON.parse(window.localStorage.getItem("axiom-flow:whale-tracker:v1") || "{}") }; }
+    catch { return { ...DEFAULT_WHALE_SETTINGS }; }
+  });
+  const updateWhaleSettings = useCallback((next: WhaleTrackerSettings) => {
+    setWhaleSettings(next);
+    try { window.localStorage.setItem("axiom-flow:whale-tracker:v1", JSON.stringify(next)); } catch { /* optional preference */ }
+    window.dispatchEvent(new Event("axiom-flow:whale-settings"));
+  }, []);
   const requestRef = useRef<AbortController | null>(null);
   const streamStatusRef = useRef<StreamStatus>("connecting");
   const signalsRef = useRef<SignalRecord[]>(signals);
@@ -875,6 +887,8 @@ export default function Terminal() {
               signals={signals}
               historicalSignals={historicalSignals}
               orderFlowBars={stream.orderFlowBars}
+              whaleTracker={stream.whaleTracker}
+              whaleSettings={whaleSettings}
             />
             ) : (
               <div className="chart-loading">
@@ -887,6 +901,7 @@ export default function Terminal() {
               <span>{locale === "ru" ? "ОЦЕНОЧНЫЕ ГИПОТЕЗЫ ЛИКВИДНОСТИ · НЕ ГАРАНТИРОВАННЫЕ ОРДЕРА" : "ESTIMATED LIQUIDITY HYPOTHESES · NOT GUARANTEED ORDERS"}</span>
               <span>{locale === "ru" ? "Анализ закрытой свечи" : "Closed-candle analysis"} · {interval}m</span>
             </div>
+            <WhaleTrackerPanel symbol={symbol} interval={interval} snapshot={stream.whaleTracker} settings={whaleSettings} onSettings={updateWhaleSettings} />
             <MultiTimeframePanel symbol={symbol} interval={interval} onLevels={setMtfLevels} onAnalysis={setMtfAnalysis} />
             <WhyPriceMoving explanation={explanation} />
             <div className="analysis">

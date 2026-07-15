@@ -137,6 +137,22 @@ Per-candle aggregates include aggressive buy/sell volume and delta, CVD dynamics
 
 The AOFP histogram is an independent synchronized chart pane and is enabled by default. Its preference and sensitivity mode are stored locally. AOFP is explicitly **not a standalone entry/exit signal** and does not participate in validated live strategy gates until a separate microstructure-history backtest has sufficient out-of-sample evidence. OHLCV is never used to fabricate historical order flow. Finalized aggregates are written to `GET|PUT /api/order-flow`; if the configured durable backend is unavailable the UI declares live-session-only history.
 
+### Axiom Whale Tracker (AWT)
+
+AWT is an explainable probabilistic tracker for likely large-player activity. Public data cannot identify a participant or reveal an exact position, so the UI deliberately uses language such as `probable whale activity`, `estimated entry`, `position likely active`, `possible partial exit`, `exit probability` and `hypothesis lost`.
+
+Architecture:
+
+1. The shared Market Data Layer parses and reconstructs the existing Bybit `publicTrade`, `orderbook.50`, `kline`, ticker/open-interest and liquidation streams. No duplicate WebSocket is opened.
+2. AOFP and `WhaleTrackerEngine` independently consume the same mutable, batched buffers. Trade direction is always taker side. Trade IDs are deduplicated, symbol isolation is enforced, sequence regression fails closed, and an order-book update gap forces resynchronization.
+3. Adaptive large-trade classification uses a rolling notional distribution, median, MAD, percentile rank and robust z-score. `ELEVATED`, `LARGE`, `VERY_LARGE` and `EXTREME` observations can form side/time/price-bounded execution clusters. Cluster and Whale VWAP are volume weighted: `sum(price × anomalous volume) / sum(anomalous volume)`.
+4. Entry Score weights anomalous flow 25%, OI 20%, clustering 15%, absorption/replenishment 15%, price response 10%, persistent book behavior 10% and liquidations 5%. Holding Score uses OI retention 25%, VWAP retention 20%, defense 15%, directional flow 15%, absence of exit flow 15% and structure/response 10%. Exit Score uses opposite flow 25%, OI contraction 20%, level loss 15%, distribution 15%, CVD divergence 10%, disappearing liquidity 10% and liquidations 5%.
+5. The state machine preserves immutable events instead of repainting them: `POSSIBLE_ACCUMULATION → ENTRY_DETECTED → POSITION_ACTIVE → ADDING / DEFENDING → PARTIAL_EXIT → EXIT_DETECTED / FAILED / POSSIBLE_FORCED_EXIT / LOST_TRACK`. One LONG and one SHORT hypothesis may coexist; comparable opposing evidence displays `WHALE CONFLICT`.
+6. The chart layer provides timestamp-aligned markers, Whale VWAP, entry zone, defense and invalidation lines. ON/OFF, marker visibility, sensitivity and minimum confidence are stored in `localStorage`. AWT remains context-only and does not alter the validated Signal Engine.
+7. `GET|PUT /api/whale-tracker` stores bounded microstructure snapshots, execution clusters, OI/liquidation aggregates, immutable events and hypotheses through the shared durable backend. The UI explicitly reports live-session-only mode when persistence is unavailable.
+
+`validateWhaleHistory` accepts only timestamped microstructure snapshots and declares insufficient history until a meaningful sample exists. A production validation study must use chronological 60/20/20 partitions, expanding walk-forward folds, point-in-time signals, fees, spread, slippage and latency, then report false entry/exit rates, MFE/MAE, expectancy, profit factor, drawdown, score/confidence buckets and calibration by symbol/timeframe/regime. Until that out-of-sample evidence exists the UI displays `AWT LIVE · NOT YET HISTORICALLY VALIDATED`.
+
 - `GET /api/history` serves a bounded visible page (900 initially, 1,000 per lazy page); the browser buffer is capped at 5,000 candles.
 - `GET /api/analysis` calculates closed-candle multi-timeframe context on the server. Default windows are 500 local, 2,000 medium and 7,500 macro candles.
 - `GET /api/backtest?...&candles=15000|30000|50000` paginates Bybit in 1,000-candle pages and returns metrics instead of the full candle set.

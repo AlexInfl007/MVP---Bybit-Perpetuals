@@ -5,7 +5,7 @@ export type StreamEvent =
   | { type: "orderbook"; symbol: string; interval: string; bids: string[][]; asks: string[][]; receivedAt: number }
   | { type: "kline"; symbol: string; interval: string; candle: RawCandle; confirmed: boolean; receivedAt: number }
   | { type: "liquidation"; symbol: string; interval: string; items: Market["liquidations"]; receivedAt: number }
-  | { type: "public-trade"; symbol: string; interval: string; items: { id: string; price: string; size: string; side: "Buy" | "Sell"; time: string; sequence: number | null }[]; receivedAt: number };
+  | { type: "public-trade"; symbol: string; interval: string; items: { id: string; price: string; size: string; notional: number; side: "Buy" | "Sell"; time: string; sequence: number | null; blockTrade: boolean }[]; receivedAt: number };
 
 export type StreamUpdate = StreamEvent | {
   type: "orderbook-update";
@@ -19,6 +19,7 @@ export type StreamUpdate = StreamEvent | {
   engineTimestamp: number | null;
   receivedAt: number;
 };
+export type OrderBookStreamUpdate = Extract<StreamUpdate, { type: "orderbook-update" }>;
 
 const finiteString = (value: unknown, positive = false) =>
   typeof value === "string" && value.length > 0 && Number.isFinite(Number(value)) && (!positive || Number(value) > 0);
@@ -76,9 +77,29 @@ export function parseBybitStreamMessage(payload: unknown, symbol: string, interv
       if (!item || !finiteString(String(item.p), true) || !finiteString(String(item.v), true) ||
         (item.S !== "Buy" && item.S !== "Sell") || !Number.isInteger(Number(item.T)) || Number(item.T) <= 0 || typeof item.i !== "string") return [];
       const sequence = Number(item.seq);
-      return [{ id: item.i, price: String(item.p), size: String(item.v), side: item.S as "Buy" | "Sell", time: String(item.T), sequence: Number.isInteger(sequence) ? sequence : null }];
+      return [{ id: item.i, price: String(item.p), size: String(item.v), notional: Number(item.p) * Number(item.v), side: item.S as "Buy" | "Sell", time: String(item.T), sequence: Number.isInteger(sequence) ? sequence : null, blockTrade: item.BT === true }];
     });
     return items.length ? { type: "public-trade", symbol, interval, items, receivedAt } : null;
   }
   return null;
+}
+
+export class BybitOrderBook {
+  private bids = new Map<string, string>();
+  private asks = new Map<string, string>();
+  private lastUpdateId = -1;
+  private lastSequence = -1;
+  private synchronized = false;
+
+  apply(update: OrderBookStreamUpdate): { status: "applied"; bids: string[][]; asks: string[][] } | { status: "gap" } {
+    if (update.snapshot || update.updateId === 1) {
+      this.bids.clear(); this.asks.clear(); this.synchronized = true;
+    } else if (!this.synchronized || update.updateId <= this.lastUpdateId || update.sequence < this.lastSequence || update.updateId > this.lastUpdateId + 1) {
+      this.synchronized = false; return { status: "gap" };
+    }
+    this.lastUpdateId = update.updateId; this.lastSequence = update.sequence;
+    const applySide = (side: Map<string, string>, rows: string[][]) => rows.forEach(([price, size]) => +size === 0 ? side.delete(price) : side.set(price, size));
+    applySide(this.bids, update.bids); applySide(this.asks, update.asks);
+    return { status: "applied", bids: [...this.bids].sort((a, b) => +b[0] - +a[0]).slice(0, 50), asks: [...this.asks].sort((a, b) => +a[0] - +b[0]).slice(0, 50) };
+  }
 }
