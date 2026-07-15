@@ -28,8 +28,9 @@ import { detectMarketStructure } from "@/lib/market-explanation";
 import type { SignalRecord } from "@/components/terminal-views";
 import { DATA_WINDOWS, INTERVAL_MS, type SupportedInterval } from "@/lib/strategy-config";
 import type { HistoricalSignalOpportunity } from "@/lib/historical-signals";
+import type { OrderFlowBar, OrderFlowMode } from "@/lib/order-flow-engine";
 
-type LayerKey = "signals" | "liquidity" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes";
+type LayerKey = "signals" | "liquidity" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow";
 const layerLabels: Record<LayerKey, string> = {
   signals: "Signals",
   liquidity: "Estimated liquidity",
@@ -39,6 +40,7 @@ const layerLabels: Record<LayerKey, string> = {
   funding: "Funding",
   structure: "Market structure",
   higherTimeframes: "Higher TF levels",
+  orderFlow: "ORDER FLOW PRESSURE",
 };
 const defaultLayers: Record<LayerKey, boolean> = {
   signals: true,
@@ -49,6 +51,7 @@ const defaultLayers: Record<LayerKey, boolean> = {
   funding: false,
   structure: true,
   higherTimeframes: true,
+  orderFlow: true,
 };
 
 type HistoryPayload = {
@@ -68,6 +71,7 @@ type MarketChartProps = {
   market: Market;
   signals: SignalRecord[];
   historicalSignals: HistoricalSignalOpportunity[];
+  orderFlowBars: OrderFlowBar[];
 };
 
 const chartCandle = (item: Candle): CandlestickData<Time> => ({
@@ -84,16 +88,18 @@ const volumeBar = (item: Candle): HistogramData<Time> => ({
   color: item.c >= item.o ? "rgba(19,217,155,.35)" : "rgba(244,91,119,.35)",
 });
 
-export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals, historicalSignals }: MarketChartProps) {
+export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals, historicalSignals, orderFlowBars }: MarketChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const orderFlowSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const liveLineRef = useRef<IPriceLine | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const candlesRef = useRef<Candle[]>([]);
+  const orderFlowBarsRef = useRef<OrderFlowBar[]>([]);
   const olderEndRef = useRef<number | null>(null);
   const exhaustedRef = useRef(false);
   const loadingRef = useRef(false);
@@ -101,9 +107,29 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const [historyKey, setHistoryKey] = useState("");
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState("");
+  const [orderFlowPersistence, setOrderFlowPersistence] = useState<"durable" | "live-only">("live-only");
+  const [storedOrderFlow, setStoredOrderFlow] = useState<OrderFlowBar[]>([]);
   const [tooltip, setTooltip] = useState("");
   const [inspectedTimestamp, setInspectedTimestamp] = useState<number | null>(null);
   const [autoScale, setAutoScale] = useState(true);
+  const [orderFlowMode, setOrderFlowMode] = useState<OrderFlowMode>(() => {
+    if (typeof window === "undefined") return "balanced";
+    const saved = window.localStorage.getItem("axiom-flow:aofp-mode:v1");
+    return saved === "auto" || saved === "conservative" || saved === "aggressive" ? saved : "balanced";
+  });
+  const [orderFlowIndicators, setOrderFlowIndicators] = useState<{ cvd: boolean; absorption: boolean; liquidations: boolean }>(() => {
+    const defaults = { cvd: true, absorption: true, liquidations: true };
+    if (typeof window === "undefined") return defaults;
+    try {
+      const saved = window.localStorage.getItem("axiom-flow:aofp-indicators:v1");
+      return saved ? { ...defaults, ...JSON.parse(saved) } : defaults;
+    } catch { return defaults; }
+  });
+  const toggleOrderFlowIndicator = (key: "cvd" | "absorption" | "liquidations") => setOrderFlowIndicators((current) => {
+    const next = { ...current, [key]: !current[key] };
+    try { window.localStorage.setItem("axiom-flow:aofp-indicators:v1", JSON.stringify(next)); } catch { /* optional preference */ }
+    return next;
+  });
   const [countdown, setCountdown] = useState("");
   const [layers, setLayers] = useState<Record<LayerKey, boolean>>(() => {
     if (typeof window === "undefined") return defaultLayers;
@@ -115,6 +141,26 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     }
   });
   const loading = historyKey !== `${symbol}:${interval}`;
+  useEffect(() => { orderFlowBarsRef.current = orderFlowBars; }, [orderFlowBars]);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`/api/order-flow?symbol=${symbol}&interval=${interval}`, { signal: controller.signal }).then(async (response) => {
+      const payload = await response.json() as { bars?: OrderFlowBar[]; persistence?: { durable?: boolean } };
+      if (!response.ok) throw new Error("unavailable");
+      setStoredOrderFlow(Array.isArray(payload.bars) ? payload.bars : []);
+      setOrderFlowPersistence(payload.persistence?.durable ? "durable" : "live-only");
+    }).catch(() => { if (!controller.signal.aborted) { setStoredOrderFlow([]); setOrderFlowPersistence("live-only"); } });
+    return () => controller.abort();
+  }, [interval, symbol]);
+  useEffect(() => {
+    const finalized = orderFlowBars.filter((bar) => bar.finalized).slice(-10);
+    if (!finalized.length) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => fetch(`/api/order-flow?symbol=${symbol}&interval=${interval}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ bars: finalized }), signal: controller.signal,
+    }).then((response) => { if (response.ok) setOrderFlowPersistence("durable"); else setOrderFlowPersistence("live-only"); }).catch(() => setOrderFlowPersistence("live-only")), 1_000);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [interval, orderFlowBars, symbol]);
   const inspected = useMemo(() => {
     if (inspectedTimestamp === null) return null;
     const index = candles.findIndex((candle) => candle.t === inspectedTimestamp);
@@ -209,9 +255,18 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     });
     const volume = chart.addSeries(HistogramSeries, { priceFormat: { type: "volume" }, priceScaleId: "volume" });
     chart.priceScale("volume").applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
+    const orderFlow = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: "custom", formatter: (value: number) => `${value.toFixed(0)}` },
+      priceScaleId: "right",
+      base: 0,
+      priceLineVisible: false,
+      lastValueVisible: true,
+    }, 1);
+    chart.panes()[1]?.setHeight(120);
     chartRef.current = chart;
     candleSeriesRef.current = series;
     volumeSeriesRef.current = volume;
+    orderFlowSeriesRef.current = orderFlow;
     markersRef.current = createSeriesMarkers(series, []);
     const visibleHandler = (range: { from: number; to: number } | null) => {
       if (range && range.from < 60) loadOlderEvent();
@@ -220,7 +275,9 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     const crosshairHandler = (param: MouseEventParams<Time>) => {
       const bar = param.seriesData.get(series) as CandlestickData<Time> | undefined;
       const vol = param.seriesData.get(volume) as HistogramData<Time> | undefined;
-      setTooltip(bar && "open" in bar ? `O ${formatPrice(bar.open)}  H ${formatPrice(bar.high)}  L ${formatPrice(bar.low)}  C ${formatPrice(bar.close)}  V ${compact(vol?.value || 0)}` : "");
+      const timestamp = param.time ? Number(param.time) * 1_000 : null;
+      const flow = timestamp === null ? null : orderFlowBarsRef.current.find((item) => item.start === timestamp);
+      setTooltip(bar && "open" in bar ? `O ${formatPrice(bar.open)}  H ${formatPrice(bar.high)}  L ${formatPrice(bar.low)}  C ${formatPrice(bar.close)}  V ${compact(vol?.value || 0)}${flow ? `  · AOFP ${flow.score ?? "INSUFFICIENT"}  · CONF ${flow.confidence}%  · Δ ${(flow.normalizedDelta * 100).toFixed(1)}%  · CVD ${compact(flow.cvd)}` : ""}` : "");
     };
     chart.subscribeCrosshairMove(crosshairHandler);
     const clickHandler = (param: MouseEventParams<Time>) => {
@@ -237,6 +294,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       chartRef.current = null;
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
+      orderFlowSeriesRef.current = null;
       markersRef.current = null;
       liveLineRef.current = null;
     };
@@ -254,6 +312,19 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   useEffect(() => {
     volumeSeriesRef.current?.applyOptions({ visible: layers.volume });
   }, [layers.volume]);
+
+  useEffect(() => {
+    const series = orderFlowSeriesRef.current;
+    if (!series) return;
+    series.applyOptions({ visible: layers.orderFlow });
+    const combined = new Map(storedOrderFlow.map((bar) => [bar.start, bar]));
+    for (const bar of orderFlowBars) combined.set(bar.start, bar);
+    series.setData([...combined.values()].sort((a, b) => a.start - b.start).filter((bar) => bar.score !== null).map((bar) => ({
+      time: Math.floor(bar.start / 1_000) as UTCTimestamp,
+      value: bar.score as number,
+      color: bar.confidence < 45 ? "rgba(105,115,134,.55)" : (bar.score as number) >= 0 ? "rgba(19,217,155,.75)" : "rgba(244,91,119,.75)",
+    })));
+  }, [layers.orderFlow, orderFlowBars, storedOrderFlow]);
 
   useEffect(() => {
     const series = candleSeriesRef.current;
@@ -375,11 +446,38 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
           <button key={key} className={layers[key] ? "active" : ""} aria-pressed={layers[key]} onClick={() => toggleLayer(key)}>{layerLabels[key]}</button>
         ))}
       </div>
+      <div className="aofp-controls" aria-label="AOFP settings">
+        <strong>AOFP LIVE · NOT YET HISTORICALLY VALIDATED</strong>
+        <span>Context only · never a standalone trade signal</span>
+        {orderFlowPersistence === "live-only" && <span>LIVE SESSION ONLY · HISTORICAL ORDER FLOW IS NOT AVAILABLE</span>}
+        <label>Sensitivity
+          <select value={orderFlowMode} onChange={(event) => {
+            const next = event.target.value as OrderFlowMode;
+            setOrderFlowMode(next);
+            try { window.localStorage.setItem("axiom-flow:aofp-mode:v1", next); } catch { /* optional preference */ }
+            window.dispatchEvent(new Event("axiom-flow:aofp-settings"));
+          }}>
+            <option value="auto">Auto sensitivity</option>
+            <option value="conservative">Conservative</option>
+            <option value="balanced">Balanced</option>
+            <option value="aggressive">Aggressive</option>
+          </select>
+        </label>
+        {(["cvd", "absorption", "liquidations"] as const).map((key) => (
+          <button key={key} className={orderFlowIndicators[key] ? "active" : ""} aria-pressed={orderFlowIndicators[key]} onClick={() => toggleOrderFlowIndicator(key)}>
+            {key === "cvd" ? "Show CVD" : key === "absorption" ? "Show absorption" : "Show liquidations"}
+          </button>
+        ))}
+      </div>
       <div className="chart-canvas" ref={containerRef} aria-label={`${symbol} ${interval} minute interactive candlestick chart`} />
       <div className="context-overlays">
         {layers.openInterest && analysis && <span>OI Δ {analysis.oiChange.toFixed(2)}%</span>}
         {layers.funding && <span>Funding {(fundingRate * 100).toFixed(4)}%</span>}
         {layers.structure && analysis && <span>Structure {analysis.regime}</span>}
+        {layers.orderFlow && <span>AOFP {orderFlowBars.at(-1)?.score ?? "INSUFFICIENT_DATA"} · confidence {orderFlowBars.at(-1)?.confidence ?? 0}%</span>}
+        {layers.orderFlow && orderFlowIndicators.cvd && <span>CVD {compact(orderFlowBars.at(-1)?.cvd ?? 0)}</span>}
+        {layers.orderFlow && orderFlowIndicators.absorption && <span>Absorption {((orderFlowBars.at(-1)?.absorption ?? 0) * 100).toFixed(1)}%</span>}
+        {layers.orderFlow && orderFlowIndicators.liquidations && <span>Liq B/S {compact(orderFlowBars.at(-1)?.buyLiquidationVolume ?? 0)}/{compact(orderFlowBars.at(-1)?.sellLiquidationVolume ?? 0)}</span>}
       </div>
       {tooltip && <div className="ohlcv-tooltip">{tooltip}</div>}
       {inspected && (

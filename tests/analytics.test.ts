@@ -19,6 +19,7 @@ import { deriveDataHealthRows, getMarketSourceTimestamp } from "../src/lib/data-
 import { assembleMarketSnapshot } from "../src/lib/market-route.ts";
 import { assessScannerData, finalizeScannerRows, selectScannerValidation, summarizeScannerDiagnostics } from "../src/lib/scanner-route.ts";
 import { parseBybitStreamMessage } from "../src/lib/bybit-stream.ts";
+import { OrderFlowEngine, backtestOrderFlowBars } from "../src/lib/order-flow-engine.ts";
 import { mergeMarketSnapshots } from "../src/lib/market-state.ts";
 import { validateHistoryCacheEntry } from "../src/lib/history-cache.ts";
 import { analyzeMarketRegime } from "../src/lib/market-regime.ts";
@@ -114,6 +115,46 @@ test("WebSocket parser rejects cross-symbol and malformed payloads", () => {
   const update = parseBybitStreamMessage({ topic: "kline.15.BTCUSDT", data: [{ start: step, open: "100", high: "102", low: "99", close: "101", volume: "2", turnover: "201", confirm: true }] }, "BTCUSDT", "15", receivedAt);
   assert.equal(update?.type, "kline");
   assert.equal(update?.type === "kline" ? update.confirmed : false, true);
+});
+
+test("WebSocket parser preserves taker-side public trades and order-book sequencing", () => {
+  const trade = parseBybitStreamMessage({ topic: "publicTrade.BTCUSDT", seq: 77, data: [{ T: step, s: "BTCUSDT", S: "Buy", v: "2.5", p: "101", i: "trade-1" }] }, "BTCUSDT", "15", step + 20);
+  assert.equal(trade?.type, "public-trade");
+  assert.deepEqual(trade?.type === "public-trade" ? trade.items[0] : null, { id: "trade-1", price: "101", size: "2.5", side: "Buy", time: String(step), sequence: 77 });
+  const book = parseBybitStreamMessage({ topic: "orderbook.50.BTCUSDT", type: "snapshot", cts: step - 5, data: { u: 10, seq: 20, b: [["100", "4"]], a: [["101", "3"]] } }, "BTCUSDT", "15", step);
+  assert.equal(book?.type, "orderbook-update");
+  assert.equal(book?.type === "orderbook-update" ? book.updateId : null, 10);
+  assert.equal(book?.type === "orderbook-update" ? book.engineTimestamp : null, step - 5);
+});
+
+test("AOFP fails closed on incomplete data and freezes finalized bars", () => {
+  const engine = new OrderFlowEngine("BTCUSDT", 60_000);
+  engine.ingestTrade({ id: "one", symbol: "BTCUSDT", timestamp: 1_000, price: 100, size: 1, side: "Buy", sequence: 1 }, 1_010);
+  engine.snapshot(61_000);
+  const first = engine.snapshot()[0];
+  assert.equal(first.state, "INSUFFICIENT_DATA");
+  assert.equal(first.score, null);
+  engine.ingestTrade({ id: "late", symbol: "BTCUSDT", timestamp: 2_000, price: 999, size: 100, side: "Sell", sequence: 2 });
+  assert.deepEqual(engine.snapshot()[0], first);
+});
+
+test("AOFP scores complete taker flow on a bounded scale", () => {
+  const engine = new OrderFlowEngine("BTCUSDT", 60_000);
+  for (let index = 0; index < 24; index += 1)
+    engine.ingestTrade({ id: String(index), symbol: "BTCUSDT", timestamp: 1_000 + index * 100, price: 100 + index * 0.01, size: 1, side: index < 20 ? "Buy" : "Sell", sequence: index });
+  for (let index = 0; index < 3; index += 1)
+    engine.ingestBook({ timestamp: 2_000 + index * 100, bids: [[100, 20]], asks: [[101, 5]], updateId: index + 1, sequence: index + 1, engineTimestamp: null });
+  const bar = engine.snapshot(61_000)[0];
+  assert.ok(bar.score !== null && bar.score >= -100 && bar.score <= 100);
+  assert.ok(bar.confidence > 0 && bar.confidence <= 100);
+  assert.equal(bar.takerBuyVolume, 20);
+  assert.equal(bar.takerSellVolume, 4);
+});
+
+test("AOFP backtest refuses insufficient microstructure history instead of using OHLCV proxies", () => {
+  const report = backtestOrderFlowBars([], 10);
+  assert.equal(report.status, "INSUFFICIENT_MICROSTRUCTURE_HISTORY");
+  assert.equal(report.directionalAccuracy, null);
 });
 
 test("signal lifecycle reconciles active, target, stop and expiry deterministically", () => {

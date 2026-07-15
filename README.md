@@ -129,6 +129,14 @@ Docker: задайте `CRON_SECRET`, затем выполните `docker comp
 
 ## History, MTF and chart architecture
 
+### Axiom Order Flow Pressure (AOFP)
+
+AOFP consumes Bybit V5 `publicTrade`, `orderbook.50`, `allLiquidation` and ticker/open-interest updates. Trades are classified by taker side; the order book is rebuilt from snapshot plus deltas with update/sequence gap detection and forced resynchronization. The browser batches microstructure events before updating React.
+
+Per-candle aggregates include aggressive buy/sell volume and delta, CVD dynamics, relative large-trade activity, weighted book pressure, additions/cancellations, replenishment, possible spoof-like churn, absorption, price efficiency, open-interest change, liquidations, completeness and latency. Robust rolling median/MAD normalization avoids fixed cross-symbol thresholds. AOFP is a bounded `-100..100` context score with a separate confidence value; incomplete data fails closed as `INSUFFICIENT_DATA`.
+
+The AOFP histogram is an independent synchronized chart pane and is enabled by default. Its preference and sensitivity mode are stored locally. AOFP is explicitly **not a standalone entry/exit signal** and does not participate in validated live strategy gates until a separate microstructure-history backtest has sufficient out-of-sample evidence. OHLCV is never used to fabricate historical order flow. Finalized aggregates are written to `GET|PUT /api/order-flow`; if the configured durable backend is unavailable the UI declares live-session-only history.
+
 - `GET /api/history` serves a bounded visible page (900 initially, 1,000 per lazy page); the browser buffer is capped at 5,000 candles.
 - `GET /api/analysis` calculates closed-candle multi-timeframe context on the server. Default windows are 500 local, 2,000 medium and 7,500 macro candles.
 - `GET /api/backtest?...&candles=15000|30000|50000` paginates Bybit in 1,000-candle pages and returns metrics instead of the full candle set.

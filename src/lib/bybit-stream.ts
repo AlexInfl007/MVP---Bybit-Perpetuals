@@ -4,7 +4,8 @@ export type StreamEvent =
   | { type: "ticker"; symbol: string; interval: string; data: Partial<Market["ticker"]>; receivedAt: number }
   | { type: "orderbook"; symbol: string; interval: string; bids: string[][]; asks: string[][]; receivedAt: number }
   | { type: "kline"; symbol: string; interval: string; candle: RawCandle; confirmed: boolean; receivedAt: number }
-  | { type: "liquidation"; symbol: string; interval: string; items: Market["liquidations"]; receivedAt: number };
+  | { type: "liquidation"; symbol: string; interval: string; items: Market["liquidations"]; receivedAt: number }
+  | { type: "public-trade"; symbol: string; interval: string; items: { id: string; price: string; size: string; side: "Buy" | "Sell"; time: string; sequence: number | null }[]; receivedAt: number };
 
 export type StreamUpdate = StreamEvent | {
   type: "orderbook-update";
@@ -13,6 +14,9 @@ export type StreamUpdate = StreamEvent | {
   snapshot: boolean;
   bids: string[][];
   asks: string[][];
+  updateId: number;
+  sequence: number;
+  engineTimestamp: number | null;
   receivedAt: number;
 };
 
@@ -40,7 +44,9 @@ export function parseBybitStreamMessage(payload: unknown, symbol: string, interv
     if (!data) return null;
     const bids = bookRows(data.b), asks = bookRows(data.a);
     if (!bids.length && !asks.length) return null;
-    return { type: "orderbook-update", symbol, interval, snapshot: message.type === "snapshot", bids, asks, receivedAt };
+    const updateId = Number(data.u), sequence = Number(data.seq), engineTimestamp = Number(message.cts);
+    if (!Number.isInteger(updateId) || updateId < 0 || !Number.isInteger(sequence) || sequence < 0) return null;
+    return { type: "orderbook-update", symbol, interval, snapshot: message.type === "snapshot", bids, asks, updateId, sequence, engineTimestamp: Number.isInteger(engineTimestamp) ? engineTimestamp : null, receivedAt };
   }
   if (message.topic === `kline.${interval}.${symbol}`) {
     const item = Array.isArray(message.data) ? object(message.data[0]) : null;
@@ -62,6 +68,17 @@ export function parseBybitStreamMessage(payload: unknown, symbol: string, interv
       return [{ price: String(item.p), size: String(item.v), side: item.S, time: String(item.T) }];
     });
     return items.length ? { type: "liquidation", symbol, interval, items, receivedAt } : null;
+  }
+  if (message.topic === `publicTrade.${symbol}`) {
+    const rows = Array.isArray(message.data) ? message.data : [message.data];
+    const sequence = Number(message.seq);
+    const items = rows.flatMap((value) => {
+      const item = object(value);
+      if (!item || !finiteString(String(item.p), true) || !finiteString(String(item.v), true) ||
+        (item.S !== "Buy" && item.S !== "Sell") || !Number.isInteger(Number(item.T)) || Number(item.T) <= 0 || typeof item.i !== "string") return [];
+      return [{ id: item.i, price: String(item.p), size: String(item.v), side: item.S as "Buy" | "Sell", time: String(item.T), sequence: Number.isInteger(sequence) ? sequence : null }];
+    });
+    return items.length ? { type: "public-trade", symbol, interval, items, receivedAt } : null;
   }
   return null;
 }

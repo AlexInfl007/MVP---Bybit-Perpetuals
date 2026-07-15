@@ -650,6 +650,13 @@ export default function Terminal() {
           liquidations: [...event.items, ...base.liquidations].slice(0, 200),
           health: { ...base.health, liquidations: { status: "live", updatedAt: event.receivedAt } },
         };
+      if (event.type === "public-trade")
+        return {
+          ...base,
+          receivedAt: event.receivedAt,
+          trades: [...event.items.map((item) => ({ execId: item.id, price: item.price, size: item.size, side: item.side, time: item.time })), ...base.trades].slice(0, 200),
+          health: { ...base.health, trades: { status: "live", updatedAt: event.receivedAt } },
+        };
       const index = base.klines.findIndex(
         (item) => item[0] === event.candle[0],
       );
@@ -867,6 +874,7 @@ export default function Terminal() {
               market={activeMarket}
               signals={signals}
               historicalSignals={historicalSignals}
+              orderFlowBars={stream.orderFlowBars}
             />
             ) : (
               <div className="chart-loading">
