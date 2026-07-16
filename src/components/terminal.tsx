@@ -12,6 +12,7 @@ import {
 } from "@/components/terminal-views";
 import { AdvancedBacktestView } from "@/components/advanced-backtest-view";
 import { MarketChart } from "@/components/market-chart";
+import { MarketSelector } from "@/components/market-selector";
 import { WhaleTrackerPanel } from "@/components/whale-tracker-panel";
 import { MultiTimeframePanel } from "@/components/multi-timeframe-panel";
 import { WhyPriceMoving } from "@/components/why-price-moving";
@@ -37,7 +38,7 @@ import {
   type StreamEvent,
   type StreamStatus,
 } from "@/hooks/use-bybit-stream";
-import { INTERVAL_MS, PAPER_TRADING_CONFIG, STRATEGY, type SupportedInterval } from "@/lib/strategy-config";
+import { INTERVAL_MS, PAPER_TRADING_CONFIG, STRATEGY, SUPPORTED_SYMBOLS, isSupportedSymbol, type SupportedInterval } from "@/lib/strategy-config";
 import { createBrowserSignalRepository, reconcileSignals } from "@/lib/signal-store";
 import { mergeMarketSnapshots } from "@/lib/market-state";
 import { conservativeCryptoCorrelationGroup, evaluateRisk, type AccountRiskState } from "@/lib/risk-engine";
@@ -47,6 +48,7 @@ import { journalSyncState, loadServerJournal, mergeJournalClientRecords, saveSer
 import { evaluateLiveProfitabilityFilter } from "@/lib/profitability-filter";
 import { collectHistoricalSignalOpportunities } from "@/lib/historical-signals";
 import { DEFAULT_WHALE_SETTINGS, type WhaleTrackerSettings } from "@/lib/whale-tracker-engine";
+import type { PerpetualInstrument } from "@/lib/perpetual-instruments";
 
 const tabs = ["Terminal", "Scanner", "Signals", "Paper", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
 const timeframes = [
@@ -56,17 +58,6 @@ const timeframes = [
   ["60", "1h"],
   ["240", "4h"],
 ] as const;
-const symbols = [
-  "BTCUSDT",
-  "ETHUSDT",
-  "SOLUSDT",
-  "BNBUSDT",
-  "XRPUSDT",
-  "DOGEUSDT",
-  "LINKUSDT",
-  "ADAUSDT",
-] as const;
-
 type Locale = "en" | "ru";
 const localeKey = "axiom-flow:locale";
 const localeEvent = "axiom-flow:locale-change";
@@ -250,7 +241,11 @@ export function LegacyCandleChart({
 }
 
 export default function Terminal() {
-  const [symbol, setSymbol] = useState("BTCUSDT"),
+  const [symbol, setSymbol] = useState(() => {
+      if (typeof window === "undefined") return "BTCUSDT";
+      const saved = window.localStorage.getItem("axiom-flow:selected-market:v1")?.toUpperCase() ?? "";
+      return isSupportedSymbol(saved) ? saved : "BTCUSDT";
+    }),
     [interval, setTimeframe] = useState("15"),
     [market, setMarket] = useState<Market | null>(null),
     [error, setError] = useState(""),
@@ -268,6 +263,9 @@ export default function Terminal() {
       Record<string, AdvancedBacktestResult["verdict"]>
     >({}),
     [profitability, setProfitability] = useState<Record<string, ValidationPayload>>({});
+  const [instruments, setInstruments] = useState<PerpetualInstrument[]>([]);
+  const [instrumentsLoading, setInstrumentsLoading] = useState(true);
+  const [instrumentsError, setInstrumentsError] = useState("");
   const [whaleSettings, setWhaleSettings] = useState<WhaleTrackerSettings>(() => {
     if (typeof window === "undefined") return { ...DEFAULT_WHALE_SETTINGS };
     try { return { ...DEFAULT_WHALE_SETTINGS, ...JSON.parse(window.localStorage.getItem("axiom-flow:whale-tracker:v1") || "{}") }; }
@@ -278,6 +276,22 @@ export default function Terminal() {
     try { window.localStorage.setItem("axiom-flow:whale-tracker:v1", JSON.stringify(next)); } catch { /* optional preference */ }
     window.dispatchEvent(new Event("axiom-flow:whale-settings"));
   }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/instruments", { signal: controller.signal }).then(async (response) => {
+      const payload = await response.json() as { instruments?: PerpetualInstrument[]; error?: string };
+      if (!response.ok) throw new Error(payload.error || "Bybit instruments unavailable");
+      const next = Array.isArray(payload.instruments) ? payload.instruments : [];
+      setInstruments(next);
+      setSymbol((current) => next.length && !next.some((item) => item.symbol === current) ? next.find((item) => item.symbol === "BTCUSDT")?.symbol ?? next[0].symbol : current);
+      setInstrumentsError("");
+    }).catch((error) => { if (!controller.signal.aborted) setInstrumentsError(error instanceof Error ? error.message : "Bybit instruments unavailable"); })
+      .finally(() => { if (!controller.signal.aborted) setInstrumentsLoading(false); });
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
+    try { window.localStorage.setItem("axiom-flow:selected-market:v1", symbol); } catch { /* optional preference */ }
+  }, [symbol]);
   const requestRef = useRef<AbortController | null>(null);
   const streamStatusRef = useRef<StreamStatus>("connecting");
   const signalsRef = useRef<SignalRecord[]>(signals);
@@ -831,6 +845,9 @@ export default function Terminal() {
       <TickerBar
         symbol={symbol}
         setSymbol={setSymbol}
+        instruments={instruments}
+        instrumentsLoading={instrumentsLoading}
+        instrumentsError={instrumentsError}
         market={activeMarket}
         price={price}
         change={change}
@@ -849,6 +866,7 @@ export default function Terminal() {
           <Watchlist
             symbol={symbol}
             setSymbol={setSymbol}
+            instruments={instruments}
             market={activeMarket}
             analysis={analysis}
             change={change}
@@ -1100,6 +1118,9 @@ function Header({
 function TickerBar({
   symbol,
   setSymbol,
+  instruments,
+  instrumentsLoading,
+  instrumentsError,
   market,
   price,
   change,
@@ -1107,6 +1128,9 @@ function TickerBar({
 }: {
   symbol: string;
   setSymbol: (value: string) => void;
+  instruments: PerpetualInstrument[];
+  instrumentsLoading: boolean;
+  instrumentsError: string;
   market: Market | null;
   price: number;
   change: number;
@@ -1115,17 +1139,7 @@ function TickerBar({
   return (
     <section className="tickerbar">
       <div className="selector">
-        <strong>{symbol.replace("USDT", "")}</strong>
-        <span>/ USDT</span>
-        <select
-          aria-label="Торговая пара"
-          value={symbol}
-          onChange={(event) => setSymbol(event.target.value)}
-        >
-          {symbols.map((item) => (
-            <option key={item}>{item}</option>
-          ))}
-        </select>
+        <MarketSelector symbol={symbol} instruments={instruments} loading={instrumentsLoading} error={instrumentsError} locale={locale} onSelect={setSymbol} />
       </div>
       <div className="quote">
         <b>{price ? formatPrice(price) : "—"}</b>
@@ -1140,7 +1154,7 @@ function TickerBar({
       <Metric
         label={locale === "ru" ? "ОТКРЫТЫЙ ИНТЕРЕС" : "OPEN INTEREST"}
         value={
-          market ? `$${compact(+market.ticker.openInterest * price)}` : "—"
+          market ? `$${compact(Number(market.ticker.openInterestValue) || +market.ticker.openInterest * price)}` : "—"
         }
         accent
       />
@@ -1160,6 +1174,7 @@ function TickerBar({
 function Watchlist({
   symbol,
   setSymbol,
+  instruments,
   market,
   analysis,
   change,
@@ -1167,15 +1182,21 @@ function Watchlist({
 }: {
   symbol: string;
   setSymbol: (value: string) => void;
+  instruments: PerpetualInstrument[];
   market: Market | null;
   analysis: ReturnType<typeof analyze>;
   change: number;
   locale: "en" | "ru";
 }) {
+  const marketSymbols = instruments.length
+    ? [...new Set([symbol, ...instruments.slice(0, 14).map((item) => item.symbol)])].slice(0, 14)
+    : [...SUPPORTED_SYMBOLS];
   return (
     <aside className="watch">
       <div className="panel-title">{locale === "ru" ? "СПИСОК РЫНКОВ" : "WATCHLIST"}</div>
-      {symbols.map((item, index) => (
+      {marketSymbols.map((item, index) => {
+        const instrument = instruments.find((candidate) => candidate.symbol === item);
+        return (
         <button
           className={`watchrow ${symbol === item ? "chosen" : ""}`}
           onClick={() => setSymbol(item)}
@@ -1185,7 +1206,7 @@ function Watchlist({
             {index === 0 ? "₿" : index === 1 ? "Ξ" : "◆"}
           </span>
           <span>
-            <b>{item.replace("USDT", "")}</b>
+            <b>{instrument?.baseCoin ?? item.replace(/USDT$|USDC$|PERP$/, "")}</b>
             <small>{locale === "ru" ? "БЕССРОЧНЫЙ" : "PERPETUAL"}</small>
           </span>
           <span
@@ -1198,7 +1219,8 @@ function Watchlist({
               : "—"}
           </span>
         </button>
-      ))}
+        );
+      })}
       <div className="regime">
         <small>{locale === "ru" ? "РЕЖИМ РЫНКА · РАСЧЁТНЫЙ" : "MARKET REGIME · CALCULATED"}</small>
         <b>{analysis?.regime ?? "AWAITING DATA"}</b>

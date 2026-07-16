@@ -129,6 +129,10 @@ Docker: задайте `CRON_SECRET`, затем выполните `docker comp
 
 ## History, MTF and chart architecture
 
+The terminal market picker is no longer limited to the eight scanner symbols. `GET /api/instruments` cursor-paginates Bybit `instruments-info?category=linear`, filters active `LinearPerpetual` contracts, and joins the full USDT/USDC catalogue with ticker price, 24-hour change, turnover and open-interest value. The searchable picker supports settlement filters and locally stored favourites. Live routes accept safely formatted symbols selected from this catalogue; the Scanner intentionally retains its bounded eight-symbol validation rotation so unvalidated markets are not presented as production-ready.
+
+The Lightweight Charts workspace supports wheel/pinch scaling, kinetic pan, draggable axes, lazy history, a remembered viewport per symbol/timeframe, adjustable height and fullscreen. Toolbar and keyboard controls provide zoom (`+`/`-`), fit (`0`), live edge (`End`), normal/log price scale (`L`), magnet crosshair (`M`), fullscreen (`F`) and PNG snapshot (`S`). Analytical layers and chart preferences persist locally.
+
 ### Axiom Order Flow Pressure (AOFP)
 
 AOFP consumes Bybit V5 `publicTrade`, `orderbook.50`, `allLiquidation` and ticker/open-interest updates. Trades are classified by taker side; the order book is rebuilt from snapshot plus deltas with update/sequence gap detection and forced resynchronization. The browser batches microstructure events before updating React.

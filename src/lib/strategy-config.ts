@@ -11,7 +11,9 @@ export const SUPPORTED_SYMBOLS = [
 
 export const SUPPORTED_INTERVALS = ["1", "5", "15", "60", "240"] as const;
 
-export type SupportedSymbol = (typeof SUPPORTED_SYMBOLS)[number];
+// Live routes accept every active Bybit linear perpetual selected from /api/instruments.
+// The static list remains the deliberately bounded scanner/validation rotation.
+export type SupportedSymbol = string;
 export type SupportedInterval = (typeof SUPPORTED_INTERVALS)[number];
 
 export const INTERVAL_MS: Record<SupportedInterval, number> = {
@@ -236,7 +238,9 @@ export const DEGRADATION_CONFIG = {
 } as const;
 
 export function isSupportedSymbol(value: string): value is SupportedSymbol {
-  return (SUPPORTED_SYMBOLS as readonly string[]).includes(value);
+  // Bybit names USDT linear perpetuals with a USDT suffix, while a number of
+  // USDC linear perpetuals use the PERP suffix (their settleCoin remains USDC).
+  return /^[A-Z0-9]{3,32}$/.test(value) && (value.endsWith("USDT") || value.endsWith("USDC") || value.endsWith("PERP"));
 }
 
 export function isSupportedInterval(value: string): value is SupportedInterval {

@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   CandlestickSeries,
   ColorType,
   CrosshairMode,
   HistogramSeries,
   LineStyle,
+  PriceScaleMode,
   createChart,
   createSeriesMarkers,
   type CandlestickData,
@@ -108,6 +109,9 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const olderEndRef = useRef<number | null>(null);
   const exhaustedRef = useRef(false);
   const loadingRef = useRef(false);
+  const chartKeyRef = useRef(`${symbol}:${interval}`);
+  const viewportSaveTimerRef = useRef<number | null>(null);
+  const restoredViewportRef = useRef("");
   const [candles, setCandles] = useState<Candle[]>([]);
   const [historyKey, setHistoryKey] = useState("");
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -117,6 +121,9 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const [tooltip, setTooltip] = useState("");
   const [inspectedTimestamp, setInspectedTimestamp] = useState<number | null>(null);
   const [autoScale, setAutoScale] = useState(true);
+  const [logScale, setLogScale] = useState(() => typeof window !== "undefined" && window.localStorage.getItem("axiom-flow:chart-log-scale:v1") === "true");
+  const [magnetCrosshair, setMagnetCrosshair] = useState(() => typeof window === "undefined" || window.localStorage.getItem("axiom-flow:chart-magnet:v1") !== "false");
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [orderFlowMode, setOrderFlowMode] = useState<OrderFlowMode>(() => {
     if (typeof window === "undefined") return "balanced";
     const saved = window.localStorage.getItem("axiom-flow:aofp-mode:v1");
@@ -146,6 +153,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     }
   });
   const loading = historyKey !== `${symbol}:${interval}`;
+  useEffect(() => { chartKeyRef.current = `${symbol}:${interval}`; }, [interval, symbol]);
   useEffect(() => { orderFlowBarsRef.current = orderFlowBars; }, [orderFlowBars]);
   useEffect(() => {
     const controller = new AbortController();
@@ -248,11 +256,12 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       autoSize: true,
       layout: { background: { type: ColorType.Solid, color: "#080a10" }, textColor: "#697386", attributionLogo: true },
       grid: { vertLines: { color: "#151a24" }, horzLines: { color: "#151a24" } },
-      crosshair: { mode: CrosshairMode.Normal },
+      crosshair: { mode: CrosshairMode.Magnet, vertLine: { color: "#626b80", width: 1, style: LineStyle.Dashed, labelBackgroundColor: "#30384a" }, horzLine: { color: "#626b80", width: 1, style: LineStyle.Dashed, labelBackgroundColor: "#30384a" } },
       rightPriceScale: { borderColor: "#202635", autoScale: true },
-      timeScale: { borderColor: "#202635", timeVisible: true, secondsVisible: false, rightOffset: 8, barSpacing: 7, minBarSpacing: 2 },
+      timeScale: { borderColor: "#202635", timeVisible: true, secondsVisible: false, rightOffset: 8, rightOffsetPixels: 64, barSpacing: 7, minBarSpacing: 2, fixLeftEdge: false, lockVisibleTimeRangeOnResize: true },
       handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
       handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
+      kineticScroll: { mouse: true, touch: true },
     });
     const series = chart.addSeries(CandlestickSeries, {
       upColor: "#13d99b",
@@ -287,6 +296,10 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     markersRef.current = createSeriesMarkers(series, []);
     const visibleHandler = (range: { from: number; to: number } | null) => {
       if (range && range.from < 60) loadOlderEvent();
+      if (range && viewportSaveTimerRef.current === null) viewportSaveTimerRef.current = window.setTimeout(() => {
+        viewportSaveTimerRef.current = null;
+        try { window.localStorage.setItem(`axiom-flow:chart-viewport:${chartKeyRef.current}`, JSON.stringify(range)); } catch { /* optional preference */ }
+      }, 250);
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(visibleHandler);
     const crosshairHandler = (param: MouseEventParams<Time>) => {
@@ -307,6 +320,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(visibleHandler);
       chart.unsubscribeCrosshairMove(crosshairHandler);
       chart.unsubscribeClick(clickHandler);
+      if (viewportSaveTimerRef.current !== null) window.clearTimeout(viewportSaveTimerRef.current);
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -318,13 +332,37 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   }, []);
 
   useEffect(() => {
+    chartRef.current?.applyOptions({ crosshair: { mode: magnetCrosshair ? CrosshairMode.Magnet : CrosshairMode.Normal } });
+    try { window.localStorage.setItem("axiom-flow:chart-magnet:v1", String(magnetCrosshair)); } catch { /* optional preference */ }
+  }, [magnetCrosshair]);
+
+  useEffect(() => {
+    chartRef.current?.priceScale("right").applyOptions({ mode: logScale ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal, autoScale: true });
+    try { window.localStorage.setItem("axiom-flow:chart-log-scale:v1", String(logScale)); } catch { /* optional preference */ }
+  }, [logScale]);
+
+  useEffect(() => {
+    const update = () => setIsFullscreen(document.fullscreenElement === shellRef.current);
+    document.addEventListener("fullscreenchange", update);
+    return () => document.removeEventListener("fullscreenchange", update);
+  }, []);
+
+  useEffect(() => {
     const series = candleSeriesRef.current;
     const volume = volumeSeriesRef.current;
     if (!series || !volume || !candles.length) return;
     series.setData(candles.map(chartCandle));
     volume.setData(candles.map(volumeBar));
-    if (candles.length <= DATA_WINDOWS.visibleInitial) chartRef.current?.timeScale().fitContent();
-  }, [candles]);
+    const key = `${symbol}:${interval}`;
+    if (restoredViewportRef.current !== key) {
+      restoredViewportRef.current = key;
+      let saved: { from?: number; to?: number } | null = null;
+      try { saved = JSON.parse(window.localStorage.getItem(`axiom-flow:chart-viewport:${key}`) || "null") as { from?: number; to?: number } | null; } catch { saved = null; }
+      if (saved && Number.isFinite(saved.from) && Number.isFinite(saved.to) && Number(saved.to) > Number(saved.from))
+        chartRef.current?.timeScale().setVisibleLogicalRange({ from: Math.max(-10, Number(saved.from)), to: Math.min(candles.length + 20, Number(saved.to)) });
+      else chartRef.current?.timeScale().setVisibleLogicalRange({ from: Math.max(0, candles.length - 180), to: candles.length + 8 });
+    }
+  }, [candles, interval, symbol]);
 
   useEffect(() => {
     volumeSeriesRef.current?.applyOptions({ visible: layers.volume });
@@ -464,20 +502,72 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     return !current;
   });
 
+  const toggleLogScale = () => {
+    setLogScale((current) => !current);
+    setAutoScale(true);
+  };
+
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) shellRef.current?.requestFullscreen();
     else document.exitFullscreen();
   };
 
+  const zoom = (factor: number) => {
+    const scale = chartRef.current?.timeScale();
+    if (!scale) return;
+    const current = scale.options().barSpacing;
+    scale.applyOptions({ barSpacing: Math.max(2, Math.min(60, current * factor)) });
+  };
+
+  const resetChart = () => {
+    chartRef.current?.timeScale().resetTimeScale();
+    chartRef.current?.timeScale().fitContent();
+    chartRef.current?.priceScale("right").applyOptions({ autoScale: true });
+    setAutoScale(true);
+  };
+
+  const saveScreenshot = () => {
+    const canvas = chartRef.current?.takeScreenshot(true, true);
+    canvas?.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob), anchor = document.createElement("a");
+      anchor.href = url; anchor.download = `${symbol}-${interval}m-${new Date().toISOString().replaceAll(":", "-")}.png`; anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    }, "image/png");
+  };
+
+  const handleKeyboard = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLButtonElement) return;
+    const key = event.key.toLowerCase();
+    if (key === "+" || key === "=") zoom(1.25);
+    else if (key === "-") zoom(.8);
+    else if (key === "0") resetChart();
+    else if (key === "end") chartRef.current?.timeScale().scrollToRealTime();
+    else if (key === "l") toggleLogScale();
+    else if (key === "m") setMagnetCrosshair((current) => !current);
+    else if (key === "f") toggleFullscreen();
+    else if (key === "s") saveScreenshot();
+    else return;
+    event.preventDefault();
+  };
+
   return (
-    <div className="pro-chart" ref={shellRef}>
+    <div className="pro-chart" ref={shellRef} tabIndex={0} onKeyDown={handleKeyboard}>
       <div className="chart-toolbar">
         <div className="period-buttons" aria-label="Visible period">
           {[100, 250, 500, 1000].map((count) => <button key={count} onClick={() => showBars(count)}>{count}</button>)}
         </div>
-        <button onClick={() => chartRef.current?.timeScale().scrollToRealTime()} className="go-live">Current price</button>
-        <button onClick={toggleAutoScale}>{autoScale ? "Auto price" : "Manual price"}</button>
-        <button onClick={toggleFullscreen}>Fullscreen</button>
+        <div className="chart-nav-buttons" aria-label="Chart navigation">
+          <button onClick={() => zoom(1.25)} title="Zoom in (+)" aria-label="Zoom in">＋</button>
+          <button onClick={() => zoom(.8)} title="Zoom out (-)" aria-label="Zoom out">−</button>
+          <button onClick={resetChart} title="Fit all data (0)">Fit</button>
+        </div>
+        <button onClick={() => chartRef.current?.timeScale().scrollToRealTime()} className="go-live" title="Go to current price (End)">Live</button>
+        <button onClick={toggleAutoScale} className={autoScale ? "active" : ""}>{autoScale ? "Auto" : "Manual"}</button>
+        <button onClick={toggleLogScale} className={logScale ? "active" : ""} title="Toggle logarithmic scale (L)">Log</button>
+        <button onClick={() => setMagnetCrosshair((current) => !current)} className={magnetCrosshair ? "active" : ""} title="Snap crosshair to candles (M)">Magnet</button>
+        <button onClick={saveScreenshot} title="Save chart image (S)">Snapshot</button>
+        <button onClick={toggleFullscreen} title="Toggle fullscreen (F)">{isFullscreen ? "Exit fullscreen" : "Fullscreen"}</button>
         <span className="candle-countdown">Candle closes in {countdown}</span>
       </div>
       <div className="layer-switches" aria-label="Analytical layers">
@@ -557,7 +647,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       {historyError && <div className="chart-error">{historyError}</div>}
       <div className="chart-status">
         <span>{candles.length.toLocaleString()} candles in client buffer · max {DATA_WINDOWS.visibleClientMax.toLocaleString()}</span>
-        <span>Wheel zoom · drag pan/price scale · mobile pinch</span>
+        <span>Wheel/pinch zoom · drag axes · hotkeys + − 0 End L M F S</span>
         <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Charts by TradingView</a>
       </div>
     </div>
