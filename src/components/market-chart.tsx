@@ -31,6 +31,7 @@ import { DATA_WINDOWS, INTERVAL_MS, type SupportedInterval } from "@/lib/strateg
 import type { HistoricalSignalOpportunity } from "@/lib/historical-signals";
 import type { OrderFlowBar, OrderFlowMode } from "@/lib/order-flow-engine";
 import type { TrackedWhalePosition, WhaleTrackerSettings, WhaleTrackerSnapshot } from "@/lib/whale-tracker-engine";
+import { restoreChartLogicalRange } from "@/lib/chart-viewport";
 
 type LayerKey = "signals" | "liquidity" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker";
 const layerLabels: Record<LayerKey, string> = {
@@ -358,9 +359,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       restoredViewportRef.current = key;
       let saved: { from?: number; to?: number } | null = null;
       try { saved = JSON.parse(window.localStorage.getItem(`axiom-flow:chart-viewport:${key}`) || "null") as { from?: number; to?: number } | null; } catch { saved = null; }
-      if (saved && Number.isFinite(saved.from) && Number.isFinite(saved.to) && Number(saved.to) > Number(saved.from))
-        chartRef.current?.timeScale().setVisibleLogicalRange({ from: Math.max(-10, Number(saved.from)), to: Math.min(candles.length + 20, Number(saved.to)) });
-      else chartRef.current?.timeScale().setVisibleLogicalRange({ from: Math.max(0, candles.length - 180), to: candles.length + 8 });
+      chartRef.current?.timeScale().setVisibleLogicalRange(restoreChartLogicalRange(saved, candles.length));
     }
   }, [candles, interval, symbol]);
 
