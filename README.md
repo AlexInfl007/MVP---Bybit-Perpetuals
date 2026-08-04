@@ -4,6 +4,8 @@
 
 - Phase 4 explanation engine `2026-07-14-phase4-v1` emits causal pivot confirmation, historical BOS/CHoCH/failed-break events, regime transitions and evidence, and liquidity zones with side/strength plus `active/tested/weakened/swept/invalidated/consumed` lifecycle states.
 - Trade flow, order book, OI, funding, absorption/exhaustion and price-volume divergence are presented as bounded observations. Order-book persistence, participant intent and spoofing are never inferred from a single snapshot; regime/pressure confidence is not a probability.
+- Live order-flow detector `ofe-1.0.0` records versioned wall/refill/pull/vacuum/flip/sweep/absorption/exhaustion observations with evidence and invalidation. Iceberg and spoof-like classifications remain explicitly labeled candidates; the 200-event session journal is context only and never a standalone signal.
+- The terminal opens in a chart-first `CHART + DOM` layout. CLEAN/FLOW/RESEARCH presets prevent annotation overload, while the DOM exposes cumulative depth, spread, density/depth controls and separate Tape/Events modes.
 - Phase 2 makes the data boundary fail closed: REST/WebSocket rows are validated per source and symbol, critical history must be aligned, fresh and continuous, and superseded requests cancel through remote pagination and cache writes.
 - REST and WebSocket state is selected per-source by timestamp and keeps the full 500-candle live analysis window. Historical endpoints expose explicit completeness/gap/duplicate/invalid/open-candle quality evidence.
 - Live and backtest share candidate and executable-plan code. Quotes beyond the original invalidation or more than `0.5R` from the planned entry are rejected; confirmed stops are not rewritten.
@@ -135,11 +137,19 @@ The Lightweight Charts workspace supports wheel/pinch scaling, kinetic pan, drag
 
 ### Axiom Order Flow Pressure (AOFP)
 
-AOFP consumes Bybit V5 `publicTrade`, `orderbook.50`, `allLiquidation` and ticker/open-interest updates. Trades are classified by taker side; the order book is rebuilt from snapshot plus deltas with update/sequence gap detection and forced resynchronization. The browser batches microstructure events before updating React.
+AOFP consumes Bybit V5 `publicTrade`, `orderbook.50`, `allLiquidation` and ticker/open-interest updates. Trades are classified by taker side; the order book is rebuilt from snapshot plus deltas with duplicate/out-of-order rejection, update-gap detection and forced snapshot resynchronization. The Data Health workspace exposes update ID, cross sequence, matching-engine latency, age, gap/duplicate/order/reconnect counters and `HEALTHY / DEGRADED / STALE / DISCONNECTED` state. The browser batches microstructure events before updating React. See [`docs/ORDER_BOOK.md`](docs/ORDER_BOOK.md).
 
 Per-candle aggregates include aggressive buy/sell volume and delta, CVD dynamics, relative large-trade activity, weighted book pressure, additions/cancellations, replenishment, possible spoof-like churn, absorption, price efficiency, open-interest change, liquidations, completeness and latency. Robust rolling median/MAD normalization avoids fixed cross-symbol thresholds. AOFP is a bounded `-100..100` context score with a separate confidence value; incomplete data fails closed as `INSUFFICIENT_DATA`.
 
 The AOFP histogram is an independent synchronized chart pane and is enabled by default. Its preference and sensitivity mode are stored locally. AOFP is explicitly **not a standalone entry/exit signal** and does not participate in validated live strategy gates until a separate microstructure-history backtest has sufficient out-of-sample evidence. OHLCV is never used to fabricate historical order flow. Finalized aggregates are written to `GET|PUT /api/order-flow`; if the configured durable backend is unavailable the UI declares live-session-only history.
+
+The Order Flow workspace combines the synchronized DOM and executed Trade Tape. DOM aggregation supports 1x/5x/10x instrument ticks, 10/20/30 levels, coin/USDT sizing and 0.5x/1x/2x/4x visual volume scaling. Aggregation, depth, units, row density and volume scale are persisted independently per symbol; the mouse wheel over the DOM changes that symbol's price aggregation. The tape keeps at most 500 deduplicated Bybit executions and visually groups only same-side executions within 250 ms and 1 bp. Desktop embeds the workspace beside the chart; the separate `Order Flow` tab keeps it available on narrow screens. See [`docs/ORDER_FLOW_ENGINE.md`](docs/ORDER_FLOW_ENGINE.md) and [`docs/DATA_PIPELINE.md`](docs/DATA_PIPELINE.md).
+
+The terminal starts in `CHART + DOM` focus mode with a small left chart gutter, CLEAN analytical layers and long level labels disabled. A compact market-read strip summarizes pressure balance, regime, impulse, evidence agreement, leading factor and invalidation. It fails closed to `INSUFFICIENT` when evidence is weak and is explicitly context, not a forecast or a guarantee of profitable trading.
+
+Terminal typography uses a bounded fluid scale with a 9 px minimum for dense secondary labels and larger data/control text. Wide monitors receive a wider DOM and chart gutter; 1366/1024-class laptops use compact navigation and height-aware chart sizing. Below 900 px the chart and DOM stack vertically, so order-book access is retained instead of being hidden.
+
+The optional chart heatmap shows only the current browser session: up to five minutes of one-second L50 frames, capped at 25 levels per side. It is price-scale aligned, adaptively log-scaled and explicitly labelled `SESSION ONLY`; candles are never used to fabricate earlier liquidity.
 
 ### Axiom Whale Tracker (AWT)
 

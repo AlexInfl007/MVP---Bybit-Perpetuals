@@ -4,6 +4,7 @@ import type { Analysis, Candle, Market, MarketRegime, PipelineStage, SetupId } f
 import type { ExplanationScoreComponent } from "@/lib/market-explanation";
 import { formatPrice } from "@/lib/market";
 import type { StreamStatus } from "@/hooks/use-bybit-stream";
+import type { OrderBookDiagnostics } from "@/lib/bybit-stream";
 import { STRATEGY } from "@/lib/strategy-config";
 import type { SignalStatus } from "@/lib/signal-store";
 import type { RiskDecision } from "@/lib/risk-engine";
@@ -246,7 +247,7 @@ export function DiagnosticsView({ analysis, locale = "en" }: { analysis: Analysi
   );
 }
 
-export function DataHealthView({ market, streamStatus, locale = "en" }: { market: Market | null; streamStatus: StreamStatus; locale?: "en" | "ru" }) {
+export function DataHealthView({ market, streamStatus, orderBookHealth, locale = "en" }: { market: Market | null; streamStatus: StreamStatus; orderBookHealth: OrderBookDiagnostics | null; locale?: "en" | "ru" }) {
   const ru = locale === "ru";
   const [now, setNow] = useState(0);
   const [cacheHealth, setCacheHealth] = useState<CacheHealthSnapshot | null>(null);
@@ -268,7 +269,7 @@ export function DataHealthView({ market, streamStatus, locale = "en" }: { market
   }, [marketSymbol, marketInterval]);
   const activeCacheHealth = cacheHealth && cacheHealth.symbol === marketSymbol && cacheHealth.interval === marketInterval ? cacheHealth : null;
   const entries = Object.entries(market?.health ?? {});
-  const derived = deriveDataHealthRows(market, streamStatus, now, activeCacheHealth);
+  const derived = deriveDataHealthRows(market, streamStatus, now, activeCacheHealth, orderBookHealth);
   return (
     <section className="feature-view">
       <div className="view-heading"><div><small>{ru ? "СОСТОЯНИЕ ДАННЫХ" : "DATA HEALTH"}</small><h2>{ru ? "Актуальность источников Bybit" : "Bybit source freshness"}</h2><p>{ru ? "Сбой свечей или тикера приостанавливает новые сценарии; необязательные источники корректно деградируют." : "Critical candle or ticker failures pause new scenarios; optional sources degrade gracefully."}</p></div><span className={`verdict verdict-${market?.status === "live" ? "pass" : "reject"}`}>{market?.status?.toUpperCase() ?? (ru ? "ЗАГРУЗКА" : "LOADING")}</span></div>

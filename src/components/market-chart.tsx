@@ -32,11 +32,13 @@ import type { HistoricalSignalOpportunity } from "@/lib/historical-signals";
 import type { OrderFlowBar, OrderFlowMode } from "@/lib/order-flow-engine";
 import type { TrackedWhalePosition, WhaleTrackerSettings, WhaleTrackerSnapshot } from "@/lib/whale-tracker-engine";
 import { restoreChartLogicalRange } from "@/lib/chart-viewport";
+import { heatmapIntensity, type LiquidityHeatmapFrame } from "@/lib/liquidity-heatmap";
 
-type LayerKey = "signals" | "liquidity" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker";
+type LayerKey = "signals" | "liquidity" | "heatmap" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker";
 const layerLabels: Record<LayerKey, string> = {
   signals: "Signals",
   liquidity: "Estimated liquidity",
+  heatmap: "Live liquidity heatmap",
   swings: "Swing levels",
   openInterest: "Open interest",
   volume: "Volume",
@@ -49,15 +51,22 @@ const layerLabels: Record<LayerKey, string> = {
 const defaultLayers: Record<LayerKey, boolean> = {
   signals: true,
   liquidity: true,
-  swings: true,
+  heatmap: false,
+  swings: false,
   openInterest: false,
   volume: true,
   funding: false,
-  structure: true,
-  higherTimeframes: true,
-  orderFlow: true,
-  whaleTracker: true,
+  structure: false,
+  higherTimeframes: false,
+  orderFlow: false,
+  whaleTracker: false,
 };
+const chartPresets: Record<"clean" | "flow" | "research", Record<LayerKey, boolean>> = {
+  clean: { ...defaultLayers },
+  flow: { ...defaultLayers, liquidity: false, heatmap: true, orderFlow: true },
+  research: { signals: true, liquidity: true, heatmap: true, swings: true, openInterest: true, volume: true, funding: true, structure: true, higherTimeframes: true, orderFlow: true, whaleTracker: true },
+};
+const CHART_LAYER_STORAGE = "axiom-flow:chart-layers:v3";
 
 type HistoryPayload = {
   candles: Candle[];
@@ -77,6 +86,7 @@ type MarketChartProps = {
   signals: SignalRecord[];
   historicalSignals: HistoricalSignalOpportunity[];
   orderFlowBars: OrderFlowBar[];
+  liquidityHeatmap: LiquidityHeatmapFrame[];
   whaleTracker: WhaleTrackerSnapshot | null;
   whaleSettings: WhaleTrackerSettings;
 };
@@ -95,13 +105,16 @@ const volumeBar = (item: Candle): HistogramData<Time> => ({
   color: item.c >= item.o ? "rgba(19,217,155,.35)" : "rgba(244,91,119,.35)",
 });
 
-export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals, historicalSignals, orderFlowBars, whaleTracker, whaleSettings }: MarketChartProps) {
+export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis, liveCandle, levels, market, signals, historicalSignals, orderFlowBars, liquidityHeatmap, whaleTracker, whaleSettings }: MarketChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const orderFlowSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
+  const heatmapFramesRef = useRef<LiquidityHeatmapFrame[]>([]);
+  const heatmapVisibleRef = useRef(true);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const liveLineRef = useRef<IPriceLine | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
@@ -125,6 +138,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const [logScale, setLogScale] = useState(() => typeof window !== "undefined" && window.localStorage.getItem("axiom-flow:chart-log-scale:v1") === "true");
   const [magnetCrosshair, setMagnetCrosshair] = useState(() => typeof window === "undefined" || window.localStorage.getItem("axiom-flow:chart-magnet:v1") !== "false");
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showLevelLabels, setShowLevelLabels] = useState(false);
   const [orderFlowMode, setOrderFlowMode] = useState<OrderFlowMode>(() => {
     if (typeof window === "undefined") return "balanced";
     const saved = window.localStorage.getItem("axiom-flow:aofp-mode:v1");
@@ -147,7 +161,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const [layers, setLayers] = useState<Record<LayerKey, boolean>>(() => {
     if (typeof window === "undefined") return defaultLayers;
     try {
-      const saved = window.localStorage.getItem("axiom-flow:chart-layers:v1");
+      const saved = window.localStorage.getItem(CHART_LAYER_STORAGE);
       return saved ? { ...defaultLayers, ...JSON.parse(saved) } : defaultLayers;
     } catch {
       return defaultLayers;
@@ -230,6 +244,39 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     }
   }, [fetchPage]);
   const loadOlderEvent = useEffectEvent(loadOlder);
+  const drawHeatmap = useCallback(() => {
+    const canvas = heatmapCanvasRef.current;
+    const series = candleSeriesRef.current;
+    if (!canvas || !series) return;
+    const bounds = canvas.getBoundingClientRect();
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const width = Math.max(1, Math.floor(bounds.width)), height = Math.max(1, Math.floor(bounds.height));
+    if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio)) {
+      canvas.width = Math.floor(width * ratio); canvas.height = Math.floor(height * ratio);
+    }
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+    const frames = heatmapFramesRef.current;
+    if (!heatmapVisibleRef.current || !frames.length) return;
+    const quantities = frames.flatMap((frame) => frame.levels.map((level) => level.quantity)).sort((a, b) => a - b);
+    const reference = quantities[Math.min(quantities.length - 1, Math.floor(quantities.length * .95))] ?? 1;
+    const startX = width * .55, endX = Math.max(startX + 1, width - 70);
+    const cellWidth = Math.max(1, (endX - startX) / frames.length + .35);
+    for (let frameIndex = 0; frameIndex < frames.length; frameIndex += 1) {
+      const x = startX + frameIndex / Math.max(1, frames.length - 1) * (endX - startX);
+      for (const level of frames[frameIndex].levels) {
+        const intensity = heatmapIntensity(level.quantity, reference);
+        if (intensity < .18) continue;
+        const y = series.priceToCoordinate(level.price);
+        if (y === null || y < 0 || y > height) continue;
+        const alpha = .04 + intensity * .42;
+        context.fillStyle = level.side === "bid" ? `rgba(23,216,155,${alpha})` : `rgba(240,90,120,${alpha})`;
+        context.fillRect(x, y - 2, cellWidth, 4);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -333,6 +380,21 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   }, []);
 
   useEffect(() => {
+    const canvas = heatmapCanvasRef.current;
+    if (!canvas) return;
+    const observer = new ResizeObserver(drawHeatmap);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [drawHeatmap]);
+
+  useEffect(() => {
+    heatmapFramesRef.current = liquidityHeatmap;
+    heatmapVisibleRef.current = layers.heatmap;
+    const frame = window.requestAnimationFrame(drawHeatmap);
+    return () => window.cancelAnimationFrame(frame);
+  }, [drawHeatmap, layers.heatmap, liquidityHeatmap]);
+
+  useEffect(() => {
     chartRef.current?.applyOptions({ crosshair: { mode: magnetCrosshair ? CrosshairMode.Magnet : CrosshairMode.Normal } });
     try { window.localStorage.setItem("axiom-flow:chart-magnet:v1", String(magnetCrosshair)); } catch { /* optional preference */ }
   }, [magnetCrosshair]);
@@ -391,14 +453,14 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       layers.liquidity &&
       (layers.higherTimeframes || level.sourceTimeframe === interval) &&
       (layers.swings || !level.kind.startsWith("swing")),
-    ).slice(0, 18);
+    ).slice(0, showLevelLabels ? 8 : 5);
     priceLinesRef.current.push(...visibleLevels.map((level) => series.createPriceLine({
       price: level.price,
       color: level.status === "active" ? "#876cff" : "#796a9e",
       lineWidth: level.relevance > 70 ? 2 : 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: true,
-      title: `${level.hypothesis} · ${level.sourceTimeframe}m · ${level.status} · strength ${level.strength}/100`,
+      title: showLevelLabels ? `LQ ${level.sourceTimeframe}m · ${level.strength}` : "",
     })));
     if (layers.signals && analysis?.candidate) {
       const signalLines = [
@@ -411,13 +473,13 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       )));
     }
     if (layers.whaleTracker && whaleSettings.enabled && whalePosition) {
-      if (whaleSettings.showWhaleVwap) priceLinesRef.current.push(series.createPriceLine({ price: whalePosition.whaleVwap, title: "WHALE VWAP", color: "#f4c95d", lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true }));
+      if (whaleSettings.showWhaleVwap) priceLinesRef.current.push(series.createPriceLine({ price: whalePosition.whaleVwap, title: showLevelLabels ? "WHALE VWAP" : "", color: "#f4c95d", lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true }));
       if (whaleSettings.showEntryZone) priceLinesRef.current.push(
-        series.createPriceLine({ price: whalePosition.entryLow, title: "AWT ENTRY LOW", color: "#b28aff", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }),
-        series.createPriceLine({ price: whalePosition.entryHigh, title: "AWT ENTRY HIGH", color: "#b28aff", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }),
+        series.createPriceLine({ price: whalePosition.entryLow, title: showLevelLabels ? "AWT LOW" : "", color: "#b28aff", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }),
+        series.createPriceLine({ price: whalePosition.entryHigh, title: showLevelLabels ? "AWT HIGH" : "", color: "#b28aff", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }),
       );
-      if (whaleSettings.showDefense) priceLinesRef.current.push(...whalePosition.defenseLevels.slice(-4).map((price) => series.createPriceLine({ price, title: "AWT DEFENSE", color: "#56d7c2", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true })));
-      if (whaleSettings.showInvalidation && whalePosition.invalidationLevel) priceLinesRef.current.push(series.createPriceLine({ price: whalePosition.invalidationLevel, title: "AWT INVALIDATION", color: "#f05a78", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }));
+      if (whaleSettings.showDefense) priceLinesRef.current.push(...whalePosition.defenseLevels.slice(-2).map((price) => series.createPriceLine({ price, title: showLevelLabels ? "AWT DEF" : "", color: "#56d7c2", lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true })));
+      if (whaleSettings.showInvalidation && whalePosition.invalidationLevel) priceLinesRef.current.push(series.createPriceLine({ price: whalePosition.invalidationLevel, title: showLevelLabels ? "AWT INV" : "", color: "#f05a78", lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true }));
     }
     const markers = buildChartAnnotationMarkers({
       candles,
@@ -445,8 +507,8 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       }
       markers.sort((a, b) => Number(a.time) - Number(b.time));
     }
-    markersRef.current?.setMarkers(markers);
-  }, [analysis, candles, historicalSignals, interval, layers, levels, market, signals, structureEvents, symbol, whalePosition, whaleSettings, whaleTracker]);
+    markersRef.current?.setMarkers(showLevelLabels ? markers : markers.map((marker) => ({ ...marker, text: "" })));
+  }, [analysis, candles, historicalSignals, interval, layers, levels, market, showLevelLabels, signals, structureEvents, symbol, whalePosition, whaleSettings, whaleTracker]);
 
   useEffect(() => {
     if (!liveCandle || !candleSeriesRef.current || !volumeSeriesRef.current) return;
@@ -484,12 +546,23 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const toggleLayer = (key: LayerKey) => setLayers((current) => {
     const next = { ...current, [key]: !current[key] };
     try {
-      window.localStorage.setItem("axiom-flow:chart-layers:v1", JSON.stringify(next));
+      window.localStorage.setItem(CHART_LAYER_STORAGE, JSON.stringify(next));
     } catch {
       // ignore localStorage failures
     }
     return next;
   });
+
+  const activePreset = (Object.keys(chartPresets) as Array<keyof typeof chartPresets>).find((preset) =>
+    (Object.keys(chartPresets[preset]) as LayerKey[]).every((key) => chartPresets[preset][key] === layers[key]),
+  ) ?? "custom";
+
+  const applyPreset = (preset: "clean" | "flow" | "research") => {
+    const next = chartPresets[preset];
+    setLayers(next);
+    setShowLevelLabels(preset === "research");
+    try { window.localStorage.setItem(CHART_LAYER_STORAGE, JSON.stringify(next)); } catch { /* optional preference */ }
+  };
 
   const showBars = (count: number) => {
     const total = candlesRef.current.length;
@@ -570,6 +643,11 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         <span className="candle-countdown">Candle closes in {countdown}</span>
       </div>
       <div className="layer-switches" aria-label="Analytical layers">
+        <div className="chart-presets" aria-label="Chart display presets">
+          {(["clean", "flow", "research"] as const).map((preset) => <button key={preset} className={activePreset === preset ? "active" : ""} onClick={() => applyPreset(preset)}>{preset.toUpperCase()}</button>)}
+        </div>
+        <button className={showLevelLabels ? "active" : ""} aria-pressed={showLevelLabels} onClick={() => setShowLevelLabels((current) => !current)}>{showLevelLabels ? "LABELS ON" : "LABELS OFF"}</button>
+        <span className="layer-divider" />
         {(Object.keys(layerLabels) as LayerKey[]).map((key) => (
           <button key={key} className={layers[key] ? "active" : ""} aria-pressed={layers[key]} onClick={() => toggleLayer(key)}>{layerLabels[key]}</button>
         ))}
@@ -597,7 +675,11 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
           </button>
         ))}
       </div>
-      <div className="chart-canvas" ref={containerRef} aria-label={`${symbol} ${interval} minute interactive candlestick chart`} />
+      <div className="chart-canvas-wrap">
+        <div className="chart-canvas" ref={containerRef} aria-label={`${symbol} ${interval} minute interactive candlestick chart`} />
+        <canvas className="liquidity-heatmap-canvas" ref={heatmapCanvasRef} aria-hidden="true" />
+        {layers.heatmap ? <span className="heatmap-legend">LIVE L50 HEATMAP · {liquidityHeatmap.length}s · SESSION ONLY</span> : null}
+      </div>
       {layers.orderFlow && (
         <div className="aofp-pane-label" aria-live="polite">
           <b>AXIOM ORDER FLOW PRESSURE</b>

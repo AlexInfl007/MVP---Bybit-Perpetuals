@@ -16,6 +16,7 @@ export type StreamUpdate = StreamEvent | {
   asks: string[][];
   updateId: number;
   sequence: number;
+  exchangeTimestamp: number | null;
   engineTimestamp: number | null;
   receivedAt: number;
 };
@@ -45,9 +46,9 @@ export function parseBybitStreamMessage(payload: unknown, symbol: string, interv
     if (!data) return null;
     const bids = bookRows(data.b), asks = bookRows(data.a);
     if (!bids.length && !asks.length) return null;
-    const updateId = Number(data.u), sequence = Number(data.seq), engineTimestamp = Number(message.cts);
+    const updateId = Number(data.u), sequence = Number(data.seq), exchangeTimestamp = Number(message.ts), engineTimestamp = Number(message.cts);
     if (!Number.isInteger(updateId) || updateId < 0 || !Number.isInteger(sequence) || sequence < 0) return null;
-    return { type: "orderbook-update", symbol, interval, snapshot: message.type === "snapshot", bids, asks, updateId, sequence, engineTimestamp: Number.isInteger(engineTimestamp) ? engineTimestamp : null, receivedAt };
+    return { type: "orderbook-update", symbol, interval, snapshot: message.type === "snapshot", bids, asks, updateId, sequence, exchangeTimestamp: Number.isInteger(exchangeTimestamp) ? exchangeTimestamp : null, engineTimestamp: Number.isInteger(engineTimestamp) ? engineTimestamp : null, receivedAt };
   }
   if (message.topic === `kline.${interval}.${symbol}`) {
     const item = Array.isArray(message.data) ? object(message.data[0]) : null;
@@ -90,16 +91,80 @@ export class BybitOrderBook {
   private lastUpdateId = -1;
   private lastSequence = -1;
   private synchronized = false;
+  private lastExchangeTimestamp: number | null = null;
+  private lastEngineTimestamp: number | null = null;
+  private lastReceivedAt: number | null = null;
+  private lastGapAt: number | null = null;
+  private duplicateCount = 0;
+  private outOfOrderCount = 0;
+  private gapCount = 0;
+  private reconnectCount = 0;
 
-  apply(update: OrderBookStreamUpdate): { status: "applied"; bids: string[][]; asks: string[][] } | { status: "gap" } {
+  apply(update: OrderBookStreamUpdate):
+    | { status: "applied"; bids: string[][]; asks: string[][] }
+    | { status: "ignored"; reason: "duplicate" | "out-of-order" }
+    | { status: "gap"; expectedUpdateId: number; actualUpdateId: number } {
     if (update.snapshot || update.updateId === 1) {
       this.bids.clear(); this.asks.clear(); this.synchronized = true;
-    } else if (!this.synchronized || update.updateId <= this.lastUpdateId || update.sequence < this.lastSequence || update.updateId > this.lastUpdateId + 1) {
-      this.synchronized = false; return { status: "gap" };
+    } else if (!this.synchronized) {
+      this.gapCount += 1; this.lastGapAt = update.receivedAt;
+      return { status: "gap", expectedUpdateId: this.lastUpdateId + 1, actualUpdateId: update.updateId };
+    } else if (update.updateId === this.lastUpdateId) {
+      this.duplicateCount += 1;
+      return { status: "ignored", reason: "duplicate" };
+    } else if (update.updateId < this.lastUpdateId || update.sequence <= this.lastSequence) {
+      this.outOfOrderCount += 1;
+      return { status: "ignored", reason: "out-of-order" };
+    } else if (update.updateId > this.lastUpdateId + 1) {
+      this.synchronized = false; this.gapCount += 1; this.lastGapAt = update.receivedAt;
+      return { status: "gap", expectedUpdateId: this.lastUpdateId + 1, actualUpdateId: update.updateId };
     }
     this.lastUpdateId = update.updateId; this.lastSequence = update.sequence;
+    this.lastExchangeTimestamp = update.exchangeTimestamp;
+    this.lastEngineTimestamp = update.engineTimestamp;
+    this.lastReceivedAt = update.receivedAt;
     const applySide = (side: Map<string, string>, rows: string[][]) => rows.forEach(([price, size]) => +size === 0 ? side.delete(price) : side.set(price, size));
     applySide(this.bids, update.bids); applySide(this.asks, update.asks);
     return { status: "applied", bids: [...this.bids].sort((a, b) => +b[0] - +a[0]).slice(0, 50), asks: [...this.asks].sort((a, b) => +a[0] - +b[0]).slice(0, 50) };
   }
+
+  markDisconnected() {
+    this.synchronized = false;
+    this.reconnectCount += 1;
+  }
+
+  diagnostics(now = Date.now()): OrderBookDiagnostics {
+    const ageMs = this.lastReceivedAt === null ? null : Math.max(0, now - this.lastReceivedAt);
+    const recentGap = this.lastGapAt !== null && now - this.lastGapAt < 60_000;
+    const state: OrderBookDiagnostics["state"] = !this.synchronized
+      ? "DISCONNECTED"
+      : ageMs !== null && ageMs > 15_000
+        ? "STALE"
+        : recentGap
+          ? "DEGRADED"
+          : "HEALTHY";
+    return {
+      state, synchronized: this.synchronized, lastUpdateId: this.lastUpdateId < 0 ? null : this.lastUpdateId,
+      lastSequence: this.lastSequence < 0 ? null : this.lastSequence, exchangeTimestamp: this.lastExchangeTimestamp,
+      engineTimestamp: this.lastEngineTimestamp, receivedAt: this.lastReceivedAt, ageMs,
+      latencyMs: this.lastEngineTimestamp === null || this.lastReceivedAt === null ? null : Math.max(0, this.lastReceivedAt - this.lastEngineTimestamp),
+      duplicateCount: this.duplicateCount, outOfOrderCount: this.outOfOrderCount, gapCount: this.gapCount, reconnectCount: this.reconnectCount,
+    };
+  }
 }
+
+export type OrderBookDiagnostics = {
+  state: "HEALTHY" | "DEGRADED" | "STALE" | "DISCONNECTED";
+  synchronized: boolean;
+  lastUpdateId: number | null;
+  lastSequence: number | null;
+  exchangeTimestamp: number | null;
+  engineTimestamp: number | null;
+  receivedAt: number | null;
+  ageMs: number | null;
+  latencyMs: number | null;
+  duplicateCount: number;
+  outOfOrderCount: number;
+  gapCount: number;
+  reconnectCount: number;
+};

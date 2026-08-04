@@ -46,10 +46,29 @@ test("adaptive large-trade detector uses rolling distribution rather than a fixe
 
 test("sequenced order book applies snapshot/delta/delete and rejects a gap", () => {
   const book = new BybitOrderBook();
-  const update = (partial: Partial<OrderBookStreamUpdate>): OrderBookStreamUpdate => ({ type: "orderbook-update", symbol: "BTCUSDT", interval: "1", snapshot: false, bids: [], asks: [], updateId: 1, sequence: 1, engineTimestamp: now, receivedAt: now, ...partial });
+  const update = (partial: Partial<OrderBookStreamUpdate>): OrderBookStreamUpdate => ({ type: "orderbook-update", symbol: "BTCUSDT", interval: "1", snapshot: false, bids: [], asks: [], updateId: 1, sequence: 1, exchangeTimestamp: now - 2, engineTimestamp: now - 5, receivedAt: now, ...partial });
   assert.deepEqual(book.apply(update({ snapshot: true, bids: [["100", "2"]], asks: [["101", "3"]] })), { status: "applied", bids: [["100", "2"]], asks: [["101", "3"]] });
   assert.deepEqual(book.apply(update({ updateId: 2, sequence: 2, bids: [["100", "0"], ["99", "4"]] })), { status: "applied", bids: [["99", "4"]], asks: [["101", "3"]] });
-  assert.deepEqual(book.apply(update({ updateId: 4, sequence: 4 })), { status: "gap" });
+  assert.deepEqual(book.apply(update({ updateId: 4, sequence: 4 })), { status: "gap", expectedUpdateId: 3, actualUpdateId: 4 });
+  assert.equal(book.diagnostics().state, "DISCONNECTED");
+  assert.equal(book.diagnostics().gapCount, 1);
+});
+
+test("sequenced order book ignores duplicate and out-of-order deltas without corrupting state", () => {
+  const book = new BybitOrderBook();
+  const update = (partial: Partial<OrderBookStreamUpdate>): OrderBookStreamUpdate => ({ type: "orderbook-update", symbol: "BTCUSDT", interval: "1", snapshot: false, bids: [], asks: [], updateId: 10, sequence: 10, exchangeTimestamp: now - 2, engineTimestamp: now - 5, receivedAt: now, ...partial });
+  book.apply(update({ snapshot: true, bids: [["100", "2"]], asks: [["101", "3"]] }));
+  assert.deepEqual(book.apply(update({ bids: [["100", "99"]] })), { status: "ignored", reason: "duplicate" });
+  assert.deepEqual(book.apply(update({ updateId: 11, sequence: 9, bids: [["100", "99"]] })), { status: "ignored", reason: "out-of-order" });
+  assert.deepEqual(book.apply(update({ updateId: 11, sequence: 11, bids: [["100", "4"]] })), { status: "applied", bids: [["100", "4"]], asks: [["101", "3"]] });
+  assert.deepEqual(book.diagnostics(now + 1_000), {
+    state: "HEALTHY", synchronized: true, lastUpdateId: 11, lastSequence: 11, exchangeTimestamp: now - 2,
+    engineTimestamp: now - 5, receivedAt: now, ageMs: 1_000, latencyMs: 5,
+    duplicateCount: 1, outOfOrderCount: 1, gapCount: 0, reconnectCount: 0,
+  });
+  assert.equal(book.diagnostics(now + 16_000).state, "STALE");
+  book.markDisconnected();
+  assert.equal(book.diagnostics(now + 16_000).reconnectCount, 1);
 });
 
 test("execution clusters calculate VWAP and one large trade cannot create an entry", () => {

@@ -1,5 +1,54 @@
 # Technical audit and implementation report
 
+## Improvement-plan Stage 5 / chart and DOM usability — 2026-08-05
+
+- The prior terminal devoted the first screen to watchlist and research panels while enabling nearly every annotation layer. Up to 18 verbose price-line titles and multiple marker families could obscure candles; DOM, Tape and Events competed for the same narrow right column.
+- The default is now a chart-first `CHART + DOM` layout with a viewport-height chart and a dedicated 360 px DOM. Full analytical panels remain one click away and no analytical evidence was removed.
+- Chart presets separate clean execution view, live flow context and full research. Text labels are off by default; CLEAN keeps candles, volume, signals and a small bounded set of unlabeled liquidity references.
+- Embedded Order Flow now switches between DOM, Tape and Events. DOM adds cumulative depth, spread bps, 10/20/30 rows and density control; Tape adds pause/resume for inspection.
+- Browser runtime checks confirmed the intended state transitions. The complete gate passes with 107 deterministic tests.
+
+## Improvement-plan Stage 4 / formalized order-flow events — 2026-08-05
+
+- Added detector `ofe-1.0.0` downstream of synchronized L50 reconstruction and validated public trades. It maintains bounded 200-event and 1,000-trade session buffers and publishes through the existing 250 ms UI batch.
+- Formalized wall, refill, pull, vacuum, book flip, sweep, absorption and exhaustion observations. Iceberg and spoof-like interpretations are always suffixed `CANDIDATE` because public L50 cannot prove hidden quantity, order identity or intent.
+- Every event includes adaptive metrics, duration, evidence, invalidation, quality index and source update/sequence reference. The quality index is not a calibrated probability.
+- The Order Flow workspace now exposes a dedicated live event feed labeled `OBSERVATIONS · NOT SIGNALS`; desktop runtime verification showed synchronized DOM, public Trade Tape and live wall/refill/pull observations together.
+- Six deterministic detector scenarios pass. The full gate passes with 106 tests, ESLint, TypeScript and production build. Signal Engine, profitability gates, risk vetoes and trading capability are unchanged.
+
+## Improvement-plan Stage 3 / live liquidity heatmap — 2026-08-04
+
+- The chart exposed current estimated liquidity lines but no short-term visual history of actual public L50 depth.
+- A new in-memory buffer replaces updates within one-second buckets, retains 25 levels per side and evicts frames beyond a five-minute/300-frame ceiling. It resets on subscription change and is not persisted as historical exchange evidence.
+- A pointer-transparent canvas projects bid/ask cells through the candlestick price scale. Intensity is log-scaled against rolling visible depth and remains a visual context layer only.
+- Browser verification observed a growing 18-second live buffer, a 740×326 canvas, visible bid/ask cells, functional layer toggle, no overlay/console error and no page overflow.
+- No OHLCV proxy, hidden-liquidity inference, replay claim, signal gate or trading permission was added.
+
+## Improvement-plan Stage 2 / DOM and Trade Tape — 2026-08-04
+
+- The previous UI displayed ten raw book levels but had no configurable tick aggregation. Normalized public trades fed AOFP/AWT yet were not exposed as a live executed-trade tape.
+- A bounded `TradeTapeBuffer` now deduplicates real Bybit executions and retains at most 500 newest observations. Display-only burst grouping requires matching taker side, no more than 250 ms separation and no more than 1 bp VWAP distance.
+- The DOM aggregates using the selected instrument tick size at 1x/5x/10x, supports 10/20 levels and coin/USDT sizing, and continues to consume only synchronized book updates.
+- React receives the new tape through the existing 250 ms batch. No second WebSocket, unbounded array or raw snapshot persistence path was introduced.
+- Desktop embeds DOM/Tape beside the chart. A dedicated responsive Order Flow tab makes the same module available on mobile; browser verification found no overlay, console error or horizontal page overflow.
+- Order-flow observations remain context-only and do not bypass signal, profitability, data-integrity or risk gates.
+
+## Improvement-plan audit / order-book integrity — 2026-08-04
+
+### Finding
+
+- The repository already passed its complete quality gate and contained the staged analytics, validation, risk, paper, AOFP and AWT work described below.
+- The level-50 local book rebuilt snapshot/delta data and reconnected on a missing update, but duplicate deltas were incorrectly treated as fatal gaps and the UI did not expose local reconstruction state, sequence counters or matching-engine latency.
+- The broad plan must remain staged. This iteration is restricted to the data-reliability and local-order-book boundary; it does not claim replay, complete historical depth, profitable signals or live readiness.
+
+### Outcome
+
+- Normalized order-book events retain exchange, matching-engine and receive timestamps. Duplicate and out-of-order updates are ignored without mutation; a true update-ID gap invalidates the book and forces a fresh snapshot.
+- The local book exposes `HEALTHY`, `DEGRADED`, `STALE` and `DISCONNECTED` plus update ID, cross sequence, age, latency and duplicate/order/gap/reconnect counters in Data Health.
+- AOFP and AWT consume only applied synchronized books. Tests cover snapshot, delta, zero removal, duplicate, out-of-order, missing update, stale state and reconnect diagnostics.
+- The behavior and public Bybit limitations are documented in `docs/ORDER_BOOK.md`; implementation changes are recorded in `docs/CHANGELOG_IMPLEMENTATION.md`.
+- Strategy gates and risk vetoes were not weakened. Live trading remains absent and the latest recorded OOS evidence remains negative.
+
 ## Requested phase 11 / Profitability Filter audit — 2026-07-14
 
 ### Pre-fix finding

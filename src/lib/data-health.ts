@@ -1,5 +1,6 @@
 import type { StreamStatus } from "@/hooks/use-bybit-stream";
 import { normalizeCandles, type Market } from "./market.ts";
+import type { OrderBookDiagnostics } from "./bybit-stream.ts";
 
 export type CacheHealthSnapshot = {
   symbol: string;
@@ -54,7 +55,7 @@ export function getMarketSourceTimestamp(market: Market, source: string) {
   }
 }
 
-export function deriveDataHealthRows(market: Market | null, streamStatus: StreamStatus, now: number, cacheHealth: CacheHealthSnapshot | null): DataHealthRow[] {
+export function deriveDataHealthRows(market: Market | null, streamStatus: StreamStatus, now: number, cacheHealth: CacheHealthSnapshot | null, orderBookHealth: OrderBookDiagnostics | null = null): DataHealthRow[] {
   if (!market) return [];
   const normalized = normalizeCandles(market.klines, market.interval, market.receivedAt, false);
   const closed = normalizeCandles(market.klines, market.interval, market.receivedAt, true).candles;
@@ -70,6 +71,8 @@ export function deriveDataHealthRows(market: Market | null, streamStatus: Stream
     { name: "LAST CLOSED CANDLE", value: closed.at(-1) ? new Date(closed.at(-1)!.t).toLocaleString("ru-RU") : "UNAVAILABLE", detail: `${closed.length} validated closed rows` },
     { name: "CANDLE CONTINUITY", value: `${normalized.gaps} gaps`, detail: `${normalized.duplicates} duplicates · ${normalized.invalid} invalid · ${normalized.openCandles} open` },
     { name: "ORDER BOOK FRESHNESS", value: formatAge(orderbookTs === null ? null : now - orderbookTs), detail: orderbookTs ? `Exchange ts ${new Date(orderbookTs).toLocaleString("ru-RU")}` : "No order book timestamp available" },
+    { name: "LOCAL ORDER BOOK", value: orderBookHealth?.state ?? "CONNECTING", detail: orderBookHealth ? `u ${orderBookHealth.lastUpdateId ?? "—"} · seq ${orderBookHealth.lastSequence ?? "—"} · latency ${formatAge(orderBookHealth.latencyMs)}` : "Waiting for a validated WebSocket snapshot" },
+    { name: "ORDER BOOK INTEGRITY", value: orderBookHealth ? `${orderBookHealth.gapCount} gaps` : "MEASURING", detail: orderBookHealth ? `${orderBookHealth.duplicateCount} duplicates · ${orderBookHealth.outOfOrderCount} out of order · ${orderBookHealth.reconnectCount} reconnects` : "Sequence diagnostics are not available yet" },
     { name: "OI FRESHNESS", value: formatAge(oiTs === null ? null : now - oiTs), detail: oiTs ? `Latest OI sample ${new Date(oiTs).toLocaleString("ru-RU")}` : "No open-interest sample available" },
     { name: "FUNDING FRESHNESS", value: formatAge(fundingTs === null ? null : now - fundingTs), detail: fundingTs ? `Latest funding sample ${new Date(fundingTs).toLocaleString("ru-RU")}` : "No funding sample available" },
     { name: "TRADES FRESHNESS", value: formatAge(tradesTs === null ? null : now - tradesTs), detail: tradesTs ? `Latest public trade ${new Date(tradesTs).toLocaleString("ru-RU")}` : "No recent trade sample available" },

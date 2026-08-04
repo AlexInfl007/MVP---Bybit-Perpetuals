@@ -2,6 +2,20 @@
 
 Evidence date: 2026-07-14. This matrix treats a requirement as complete only when source, automated checks and (where relevant) runtime output prove it.
 
+2026-08-04 addendum: local level-50 order-book reconstruction now distinguishes duplicate, out-of-order and missing updates, exposes exchange/engine/receive timestamps, age, latency and integrity/reconnect counters, and reports `HEALTHY / DEGRADED / STALE / DISCONNECTED` in Data Health. Raw historical depth, queue identity and hidden/RPI liquidity remain unavailable and are not inferred.
+
+Stage 2 addendum: the live DOM supports tick-size-aware aggregation, depth and size-unit controls; the executed Trade Tape uses a bounded deduplicated `publicTrade` buffer and conservative burst grouping. Desktop and mobile layouts were browser-verified. Full historical raw-depth recording and Replay remain later stages.
+
+Stage 3 addendum: a five-minute session-only liquidity heatmap now samples synchronized L50 depth once per second with bounded levels and adaptive intensity. It is visually verified and explicitly does not claim pre-session history or hidden/RPI liquidity.
+
+Stage 4 addendum: detector `ofe-1.0.0` formalizes ten bounded order-flow observation types with adaptive thresholds, evidence, invalidation and source snapshot references. Candidate terminology is mandatory for iceberg/spoof-like behavior, confidence is a quality index rather than probability, and no event is a standalone signal.
+
+Stage 5 addendum: terminal UX is now chart-first with CLEAN/FLOW/RESEARCH presets, labels off by default and a viewport-height chart. Embedded Order Flow dedicates its panel to one of DOM/Tape/Events and adds cumulative depth, spread bps, density/depth controls and Tape pause/resume.
+
+Stage 6 addendum: chart readability now includes a left gutter, reliable CLEAN first-load state and a compact fail-closed market-context strip. DOM settings and visual volume scaling are isolated per symbol; BTC and ETH profile switching was browser-verified. These controls improve observation ergonomics and do not constitute a price forecast or profitability claim.
+
+Stage 7 addendum: terminal typography now uses a bounded fluid 9–12.5 px scale rather than 6–8 px microtext. Width and height breakpoints cover wide, laptop, compact and stacked layouts; narrow Terminal mode retains the DOM below the chart. Selected-market persistence is hydration-safe.
+
 Phase 2 status: complete for data reliability and fail-closed live/backtest safety. Historical reproduction of the live MTF veto is explicitly not claimed; the `live-backtest-parity` gate blocks publication until that later work exists.
 
 Phase 4 status: complete for the bounded explanation/liquidity/regime implementation. Snapshot-only order-book persistence and full historical derivatives context remain explicit source limitations, not inferred evidence.

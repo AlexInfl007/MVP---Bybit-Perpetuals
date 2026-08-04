@@ -1,10 +1,13 @@
 "use client";
 
 import { useEffect, useEffectEvent, useState } from "react";
-import { BybitOrderBook, parseBybitStreamMessage, type StreamEvent } from "@/lib/bybit-stream";
+import { BybitOrderBook, parseBybitStreamMessage, type OrderBookDiagnostics, type StreamEvent } from "@/lib/bybit-stream";
 import { OrderFlowEngine, type OrderFlowBar } from "@/lib/order-flow-engine";
 import { INTERVAL_MS, isSupportedInterval } from "@/lib/strategy-config";
 import { DEFAULT_WHALE_SETTINGS, WhaleTrackerEngine, type WhaleTrackerSettings, type WhaleTrackerSnapshot } from "@/lib/whale-tracker-engine";
+import { TradeTapeBuffer, type TradeTapeItem } from "@/lib/order-flow-workspace";
+import { LiquidityHeatmapBuffer, type LiquidityHeatmapFrame } from "@/lib/liquidity-heatmap";
+import { OrderFlowEventEngine, type OrderFlowEvent } from "@/lib/order-flow-events";
 
 export type StreamStatus =
   | "connecting"
@@ -27,6 +30,10 @@ export function useBybitStream(
   }>({ key: "", status: "connecting", lastMessageAt: null });
   const [orderFlow, setOrderFlow] = useState<{ key: string; bars: OrderFlowBar[] }>({ key: "", bars: [] });
   const [whaleTracker, setWhaleTracker] = useState<{ key: string; snapshot: WhaleTrackerSnapshot | null }>({ key: "", snapshot: null });
+  const [orderBookHealth, setOrderBookHealth] = useState<{ key: string; value: OrderBookDiagnostics | null }>({ key: "", value: null });
+  const [tradeTape, setTradeTape] = useState<{ key: string; value: TradeTapeItem[] }>({ key: "", value: [] });
+  const [liquidityHeatmap, setLiquidityHeatmap] = useState<{ key: string; value: LiquidityHeatmapFrame[] }>({ key: "", value: [] });
+  const [orderFlowEvents, setOrderFlowEvents] = useState<{ key: string; value: OrderFlowEvent[] }>({ key: "", value: [] });
   const emitEvent = useEffectEvent(onEvent);
 
   useEffect(() => {
@@ -48,6 +55,10 @@ export function useBybitStream(
       catch { return { ...DEFAULT_WHALE_SETTINGS }; }
     };
     const whaleEngine = new WhaleTrackerEngine(symbol, interval, readWhaleSettings());
+    const tapeBuffer = new TradeTapeBuffer(500);
+    const heatmapBuffer = new LiquidityHeatmapBuffer(symbol, 1_000, 300, 25);
+    const eventEngine = new OrderFlowEventEngine(symbol);
+    let publishedHeatmapTimestamp: number | null = null;
     let pendingBook: StreamEvent | null = null;
     let previousOpenInterest: number | null = null;
     const settingsListener = () => {
@@ -109,7 +120,12 @@ export function useBybitStream(
           const nextBook = orderBook.apply(parsed);
           if (nextBook.status === "gap") {
             whaleEngine.markSequenceGap();
+            setOrderBookHealth({ key: connectionKey, value: orderBook.diagnostics(receivedAt) });
             socket?.close(4001, "orderbook sequence gap");
+            return;
+          }
+          if (nextBook.status === "ignored") {
+            setOrderBookHealth({ key: connectionKey, value: orderBook.diagnostics(receivedAt) });
             return;
           }
           const sortedBids = nextBook.bids, sortedAsks = nextBook.asks;
@@ -122,12 +138,19 @@ export function useBybitStream(
             receivedAt,
           };
           const bookSample = { timestamp: receivedAt, bids: sortedBids.map(([p, q]) => [+p, +q] as [number, number]), asks: sortedAsks.map(([p, q]) => [+p, +q] as [number, number]), updateId: parsed.updateId, sequence: parsed.sequence, engineTimestamp: parsed.engineTimestamp };
+          heatmapBuffer.ingest(receivedAt, bookSample.bids, bookSample.asks);
+          eventEngine.ingestBook(bookSample);
           engine.ingestBook(bookSample);
           whaleEngine.ingestBook(bookSample);
         } else if (parsed.type === "public-trade") {
+          tapeBuffer.ingest(parsed.items.map((item) => ({
+            id: item.id, symbol, price: +item.price, quantity: +item.size, notional: item.notional,
+            side: item.side, timestamp: +item.time, sequence: item.sequence, blockTrade: item.blockTrade,
+          })));
           for (const item of parsed.items) {
             const trade = { id: item.id, symbol, timestamp: +item.time, price: +item.price, size: +item.size, side: item.side, sequence: item.sequence };
             engine.ingestTrade(trade, receivedAt);
+            eventEngine.ingestTrade(trade);
             whaleEngine.ingestTrade({ ...trade, notional: item.notional, blockTrade: item.blockTrade }, receivedAt);
           }
         } else {
@@ -148,10 +171,20 @@ export function useBybitStream(
           const bars = engine.snapshot();
           setOrderFlow({ key: connectionKey, bars });
           setWhaleTracker({ key: connectionKey, snapshot: whaleEngine.update(bars.at(-1) ?? null) });
+          setOrderBookHealth({ key: connectionKey, value: orderBook.diagnostics() });
+          setTradeTape({ key: connectionKey, value: tapeBuffer.snapshot() });
+          setOrderFlowEvents({ key: connectionKey, value: eventEngine.snapshot() });
+          const latestHeatmapTimestamp = heatmapBuffer.latestTimestamp();
+          if (latestHeatmapTimestamp !== publishedHeatmapTimestamp) {
+            publishedHeatmapTimestamp = latestHeatmapTimestamp;
+            setLiquidityHeatmap({ key: connectionKey, value: heatmapBuffer.snapshot() });
+          }
         }, 250);
       };
       socket.onerror = () => updateStatus("error");
       socket.onclose = () => {
+        orderBook.markDisconnected();
+        setOrderBookHealth({ key: connectionKey, value: orderBook.diagnostics() });
         if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
         if (stopped) return;
         updateStatus("reconnecting");
@@ -166,6 +199,7 @@ export function useBybitStream(
     staleTimer = window.setInterval(() => {
       if (latestMessage && Date.now() - latestMessage > 15000)
         updateStatus("stale");
+      setOrderBookHealth({ key: connectionKey, value: orderBook.diagnostics() });
     }, 3000);
     return () => {
       stopped = true;
@@ -183,6 +217,6 @@ export function useBybitStream(
   }, [symbol, interval, connectionKey]);
 
   return state.key === connectionKey
-    ? { status: state.status, lastMessageAt: state.lastMessageAt, orderFlowBars: orderFlow.key === connectionKey ? orderFlow.bars : [], whaleTracker: whaleTracker.key === connectionKey ? whaleTracker.snapshot : null }
-    : { status: "connecting" as const, lastMessageAt: null, orderFlowBars: [] as OrderFlowBar[], whaleTracker: null as WhaleTrackerSnapshot | null };
+    ? { status: state.status, lastMessageAt: state.lastMessageAt, orderFlowBars: orderFlow.key === connectionKey ? orderFlow.bars : [], whaleTracker: whaleTracker.key === connectionKey ? whaleTracker.snapshot : null, orderBookHealth: orderBookHealth.key === connectionKey ? orderBookHealth.value : null, tradeTape: tradeTape.key === connectionKey ? tradeTape.value : [], liquidityHeatmap: liquidityHeatmap.key === connectionKey ? liquidityHeatmap.value : [], orderFlowEvents: orderFlowEvents.key === connectionKey ? orderFlowEvents.value : [] }
+    : { status: "connecting" as const, lastMessageAt: null, orderFlowBars: [] as OrderFlowBar[], whaleTracker: null as WhaleTrackerSnapshot | null, orderBookHealth: null as OrderBookDiagnostics | null, tradeTape: [] as TradeTapeItem[], liquidityHeatmap: [] as LiquidityHeatmapFrame[], orderFlowEvents: [] as OrderFlowEvent[] };
 }

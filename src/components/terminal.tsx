@@ -14,8 +14,10 @@ import { AdvancedBacktestView } from "@/components/advanced-backtest-view";
 import { MarketChart } from "@/components/market-chart";
 import { MarketSelector } from "@/components/market-selector";
 import { WhaleTrackerPanel } from "@/components/whale-tracker-panel";
+import { OrderFlowWorkspace } from "@/components/order-flow-workspace";
 import { MultiTimeframePanel } from "@/components/multi-timeframe-panel";
 import { WhyPriceMoving } from "@/components/why-price-moving";
+import { MarketReadStrip } from "@/components/market-read-strip";
 import type { AdvancedBacktestResult, BacktestMetrics } from "@/lib/backtest-engine";
 import { detectLiquidityLevels, type LiquidityLevel } from "@/lib/liquidity-analysis";
 import type { ProfitabilityDecision, SetupEligibility } from "@/lib/strategy-validation";
@@ -50,7 +52,7 @@ import { collectHistoricalSignalOpportunities } from "@/lib/historical-signals";
 import { DEFAULT_WHALE_SETTINGS, type WhaleTrackerSettings } from "@/lib/whale-tracker-engine";
 import type { PerpetualInstrument } from "@/lib/perpetual-instruments";
 
-const tabs = ["Terminal", "Scanner", "Signals", "Paper", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
+const tabs = ["Terminal", "Order Flow", "Scanner", "Signals", "Paper", "Diagnostics", "Data Health", "Risk", "Backtest"] as const;
 const timeframes = [
   ["1", "1m"],
   ["5", "5m"],
@@ -61,6 +63,10 @@ const timeframes = [
 type Locale = "en" | "ru";
 const localeKey = "axiom-flow:locale";
 const localeEvent = "axiom-flow:locale-change";
+const focusKey = "axiom-flow:terminal-focus:v2";
+const focusEvent = "axiom-flow:terminal-focus-change";
+const selectedMarketKey = "axiom-flow:selected-market:v1";
+const selectedMarketEvent = "axiom-flow:selected-market-change";
 function localeSnapshot(): Locale {
   const stored = window.localStorage.getItem(localeKey);
   return stored === "ru" ? "ru" : "en";
@@ -73,6 +79,30 @@ function subscribeLocale(onChange: () => void) {
 function updateLocale(locale: Locale) {
   window.localStorage.setItem(localeKey, locale);
   window.dispatchEvent(new Event(localeEvent));
+}
+function focusSnapshot() { return window.localStorage.getItem(focusKey) !== "false"; }
+function subscribeFocus(onChange: () => void) {
+  window.addEventListener("storage", onChange);
+  window.addEventListener(focusEvent, onChange);
+  return () => { window.removeEventListener("storage", onChange); window.removeEventListener(focusEvent, onChange); };
+}
+function updateFocus(value: boolean) {
+  window.localStorage.setItem(focusKey, String(value));
+  window.dispatchEvent(new Event(focusEvent));
+}
+function selectedMarketSnapshot() {
+  const saved = window.localStorage.getItem(selectedMarketKey)?.toUpperCase() ?? "";
+  return isSupportedSymbol(saved) ? saved : "BTCUSDT";
+}
+function subscribeSelectedMarket(onChange: () => void) {
+  window.addEventListener("storage", onChange);
+  window.addEventListener(selectedMarketEvent, onChange);
+  return () => { window.removeEventListener("storage", onChange); window.removeEventListener(selectedMarketEvent, onChange); };
+}
+function updateSelectedMarket(symbol: string) {
+  if (!isSupportedSymbol(symbol)) return;
+  window.localStorage.setItem(selectedMarketKey, symbol.toUpperCase());
+  window.dispatchEvent(new Event(selectedMarketEvent));
 }
 
 type ValidationPayload = {
@@ -241,12 +271,9 @@ export function LegacyCandleChart({
 }
 
 export default function Terminal() {
-  const [symbol, setSymbol] = useState(() => {
-      if (typeof window === "undefined") return "BTCUSDT";
-      const saved = window.localStorage.getItem("axiom-flow:selected-market:v1")?.toUpperCase() ?? "";
-      return isSupportedSymbol(saved) ? saved : "BTCUSDT";
-    }),
-    [interval, setTimeframe] = useState("15"),
+  const symbol = useSyncExternalStore(subscribeSelectedMarket, selectedMarketSnapshot, () => "BTCUSDT");
+  const setSymbol = useCallback((value: string) => updateSelectedMarket(value), []);
+  const [interval, setTimeframe] = useState("15"),
     [market, setMarket] = useState<Market | null>(null),
     [error, setError] = useState(""),
     [loading, setLoading] = useState(true),
@@ -266,6 +293,8 @@ export default function Terminal() {
   const [instruments, setInstruments] = useState<PerpetualInstrument[]>([]);
   const [instrumentsLoading, setInstrumentsLoading] = useState(true);
   const [instrumentsError, setInstrumentsError] = useState("");
+  const tradingFocus = useSyncExternalStore(subscribeFocus, focusSnapshot, () => true);
+  const toggleTradingFocus = () => updateFocus(!tradingFocus);
   const [whaleSettings, setWhaleSettings] = useState<WhaleTrackerSettings>(() => {
     if (typeof window === "undefined") return { ...DEFAULT_WHALE_SETTINGS };
     try { return { ...DEFAULT_WHALE_SETTINGS, ...JSON.parse(window.localStorage.getItem("axiom-flow:whale-tracker:v1") || "{}") }; }
@@ -283,15 +312,13 @@ export default function Terminal() {
       if (!response.ok) throw new Error(payload.error || "Bybit instruments unavailable");
       const next = Array.isArray(payload.instruments) ? payload.instruments : [];
       setInstruments(next);
-      setSymbol((current) => next.length && !next.some((item) => item.symbol === current) ? next.find((item) => item.symbol === "BTCUSDT")?.symbol ?? next[0].symbol : current);
+      const current = selectedMarketSnapshot();
+      if (next.length && !next.some((item) => item.symbol === current)) updateSelectedMarket(next.find((item) => item.symbol === "BTCUSDT")?.symbol ?? next[0].symbol);
       setInstrumentsError("");
     }).catch((error) => { if (!controller.signal.aborted) setInstrumentsError(error instanceof Error ? error.message : "Bybit instruments unavailable"); })
       .finally(() => { if (!controller.signal.aborted) setInstrumentsLoading(false); });
     return () => controller.abort();
   }, []);
-  useEffect(() => {
-    try { window.localStorage.setItem("axiom-flow:selected-market:v1", symbol); } catch { /* optional preference */ }
-  }, [symbol]);
   const requestRef = useRef<AbortController | null>(null);
   const streamStatusRef = useRef<StreamStatus>("connecting");
   const signalsRef = useRef<SignalRecord[]>(signals);
@@ -806,32 +833,15 @@ export default function Terminal() {
                     : activeStrategyLifecycle.status !== "PAPER_TRADING" && activeStrategyLifecycle.status !== "LIMITED_LIVE"
                       ? `${activeStrategyLifecycle.status}: ${activeStrategyLifecycle.reasons.slice(0, 3).join(" · ")}`
                       : "Eligible for paper observation only; live publication remains disabled.";
-  const liveAsks =
-    analysis?.asks ??
-    activeMarket?.orderbook.a.map((item) => [+item[0], +item[1]]) ??
+  const liveAsks: [number, number][] =
+    analysis?.asks.map(([price, quantity]) => [price, quantity] as [number, number]) ??
+    activeMarket?.orderbook.a.map((item) => [+item[0], +item[1]] as [number, number]) ??
     [];
-  const liveBids =
-    analysis?.bids ??
-    activeMarket?.orderbook.b.map((item) => [+item[0], +item[1]]) ??
+  const liveBids: [number, number][] =
+    analysis?.bids.map(([price, quantity]) => [price, quantity] as [number, number]) ??
+    activeMarket?.orderbook.b.map((item) => [+item[0], +item[1]] as [number, number]) ??
     [];
-  const orderRows = activeMarket
-      ? [
-          ...liveAsks
-            .slice(0, 10)
-            .reverse()
-            .map((item) => ({
-              side: "ask",
-              price: item[0],
-              quantity: item[1],
-            })),
-          ...liveBids.slice(0, 10).map((item) => ({
-            side: "bid",
-            price: item[0],
-            quantity: item[1],
-          })),
-        ]
-      : [],
-    maxQuantity = Math.max(1, ...orderRows.map((item) => item.quantity));
+  const selectedTickSize = instruments.find((item) => item.symbol === symbol)?.tickSize ?? 0;
   return (
     <main>
       <Header
@@ -862,7 +872,7 @@ export default function Terminal() {
         </div>
       )}
       {tab === "Terminal" ? (
-        <div className="workspace">
+        <div className={`workspace${tradingFocus ? " trading-focus" : ""}`}>
           <Watchlist
             symbol={symbol}
             setSymbol={setSymbol}
@@ -887,9 +897,11 @@ export default function Terminal() {
                 ))}
               </div>
               <div className="charttools">
-                <span>{locale === "ru" ? "РАСЧЁТНЫЕ СЛОИ" : "CALCULATED OVERLAYS"}</span>
+                <span>{tradingFocus ? (locale === "ru" ? "ГРАФИК + СТАКАН" : "CHART + DOM") : (locale === "ru" ? "ПОЛНАЯ АНАЛИТИКА" : "FULL ANALYTICS")}</span>
+                <button className={tradingFocus ? "active" : ""} onClick={toggleTradingFocus}>{tradingFocus ? (locale === "ru" ? "ПОКАЗАТЬ АНАЛИТИКУ" : "SHOW ANALYTICS") : (locale === "ru" ? "ФОКУС НА ТОРГОВЛЕ" : "TRADING FOCUS")}</button>
               </div>
             </div>
+            <MarketReadStrip explanation={explanation} locale={locale} />
             {loading && !activeMarket ? (
               <div className="chart-loading">Подключение к Bybit…</div>
             ) : activeMarket ? (
@@ -905,6 +917,7 @@ export default function Terminal() {
               signals={signals}
               historicalSignals={historicalSignals}
               orderFlowBars={stream.orderFlowBars}
+              liquidityHeatmap={stream.liquidityHeatmap}
               whaleTracker={stream.whaleTracker}
               whaleSettings={whaleSettings}
             />
@@ -919,10 +932,11 @@ export default function Terminal() {
               <span>{locale === "ru" ? "ОЦЕНОЧНЫЕ ГИПОТЕЗЫ ЛИКВИДНОСТИ · НЕ ГАРАНТИРОВАННЫЕ ОРДЕРА" : "ESTIMATED LIQUIDITY HYPOTHESES · NOT GUARANTEED ORDERS"}</span>
               <span>{locale === "ru" ? "Анализ закрытой свечи" : "Closed-candle analysis"} · {interval}m</span>
             </div>
-            <WhaleTrackerPanel symbol={symbol} interval={interval} snapshot={stream.whaleTracker} settings={whaleSettings} onSettings={updateWhaleSettings} />
-            <MultiTimeframePanel symbol={symbol} interval={interval} onLevels={setMtfLevels} onAnalysis={setMtfAnalysis} />
-            <WhyPriceMoving explanation={explanation} />
-            <div className="analysis">
+            <div className="terminal-research-panels">
+              <WhaleTrackerPanel symbol={symbol} interval={interval} snapshot={stream.whaleTracker} settings={whaleSettings} onSettings={updateWhaleSettings} />
+              <MultiTimeframePanel symbol={symbol} interval={interval} onLevels={setMtfLevels} onAnalysis={setMtfAnalysis} />
+              <WhyPriceMoving explanation={explanation} />
+              <div className="analysis">
               <div className="score">
                 <div
                   className="ring"
@@ -989,56 +1003,14 @@ export default function Terminal() {
                   <b>{activeStrategyLifecycle?.status ?? "NOT READY"}</b>
                 </p>
               </div>
+              </div>
             </div>
           </section>
-          <aside className="orderbook">
-            <div className="panel-title">
-              {locale === "ru" ? "СТАКАН" : "ORDER BOOK"} <span>{locale === "ru" ? "ОНЛАЙН" : "LIVE"}</span>
-            </div>
-            <div className="obhead">
-              <span>{locale === "ru" ? "ЦЕНА (USDT)" : "PRICE (USDT)"}</span>
-              <span>{locale === "ru" ? "ОБЪЁМ" : "SIZE"}</span>
-            </div>
-            <div className="obrows">
-              {orderRows.map((row) => (
-                <div
-                  className={`obrow ${row.side}`}
-                  key={`${row.side}-${row.price}`}
-                >
-                  <i
-                    style={{ width: `${(row.quantity / maxQuantity) * 100}%` }}
-                  />
-                  <span>{formatPrice(row.price)}</span>
-                  <b>{row.quantity.toFixed(3)}</b>
-                </div>
-              ))}
-            </div>
-            <div className="mid">
-              <b>{price ? formatPrice(price) : "—"}</b>
-              <span>{locale === "ru" ? "Маркировочная цена" : "Mark price"}</span>
-            </div>
-            <div className="imb">
-              <small>{locale === "ru" ? "ДИСБАЛАНС СТАКАНА" : "BOOK IMBALANCE"}</small>
-              <div>
-                <i
-                  style={{ width: `${((analysis?.imbalance || 0) + 1) * 50}%` }}
-                />
-              </div>
-              <p>
-                <span>
-                  BIDS{" "}
-                  {analysis ? ((analysis.imbalance + 1) * 50).toFixed(0) : 50}%
-                </span>
-                <span>
-                  ASKS{" "}
-                  {analysis ? ((1 - analysis.imbalance) * 50).toFixed(0) : 50}%
-                </span>
-              </p>
-            </div>
-          </aside>
+          <OrderFlowWorkspace symbol={symbol} bids={liveBids} asks={liveAsks} lastPrice={price} imbalance={analysis?.imbalance ?? 0} tickSize={selectedTickSize} trades={stream.tradeTape} events={stream.orderFlowEvents} health={stream.orderBookHealth} locale={locale} />
         </div>
       ) : (
         <div className="feature-shell">
+          {tab === "Order Flow" && <OrderFlowWorkspace symbol={symbol} bids={liveBids} asks={liveAsks} lastPrice={price} imbalance={analysis?.imbalance ?? 0} tickSize={selectedTickSize} trades={stream.tradeTape} events={stream.orderFlowEvents} health={stream.orderBookHealth} locale={locale} full />}{" "}
           {tab === "Scanner" && (
             <ScannerView
               onOpen={() => setTab("Terminal")}
@@ -1048,7 +1020,7 @@ export default function Terminal() {
           {tab === "Signals" && <SignalsView records={signals} historicalRecords={historicalSignals} locale={locale} />}{" "}
           {tab === "Paper" && <PaperTradingView trades={paperTrades} lifecycle={activeStrategyLifecycle} degradation={activeDegradation} qualification={activePaperQualification} persistence={journalSync} locale={locale} />}{" "}
           {tab === "Diagnostics" && <DiagnosticsView analysis={analysis} locale={locale} />}{" "}
-          {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} locale={locale} />}{" "}
+          {tab === "Data Health" && <DataHealthView market={activeMarket} streamStatus={stream.status} orderBookHealth={stream.orderBookHealth} locale={locale} />}{" "}
           {tab === "Risk" && <RiskView draft={riskAccount} decision={activeRiskDecision} onChange={(field, value) => setRiskAccount((current) => ({ ...current, [field]: value }))} locale={locale} />}{" "}
           {tab === "Backtest" && (
             <AdvancedBacktestView
