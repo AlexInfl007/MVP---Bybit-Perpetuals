@@ -210,24 +210,105 @@ export function PaperTradingView({ trades, lifecycle, degradation, qualification
 
 function formatFinite(value: number) { return Number.isFinite(value) ? value.toFixed(2) : "∞"; }
 
+function localizedRiskGate(gate: RiskDecision["gates"][number], ru: boolean) {
+  if (!ru) return { stage: gate.gate, reason: gate.reason };
+  const labels: Record<string, string> = {
+    "account-input": "Данные счёта",
+    leverage: "Кредитное плечо",
+    "execution-plan": "Вход, стоп и цель",
+    "profitability-filter": "Статистика стратегии",
+    "data-quality": "Качество рыночных данных",
+    "execution-quality": "Качество исполнения",
+    "risk-per-trade": "Риск на одну сделку",
+    "total-open-risk": "Общий открытый риск",
+    "simultaneous-positions": "Количество позиций",
+    "symbol-exposure": "Нагрузка по этой монете",
+    "directional-exposure": "Нагрузка в одном направлении",
+    "correlated-exposure": "Нагрузка связанных активов",
+    "daily-loss": "Дневной лимит убытка",
+    "weekly-loss": "Недельный лимит убытка",
+    "maximum-drawdown": "Максимальная просадка",
+    "loss-cooldown": "Пауза после серии убытков",
+    margin: "Доступная маржа",
+    "liquidation-distance": "Стоп до ликвидации",
+    "net-risk-reward": "Доходность к риску после издержек",
+  };
+  const numericReason = gate.reason
+    .replace("maximum; leverage never increases allowed risk", "максимум; плечо не увеличивает допустимый риск")
+    .replace("bps observed slippage /", "б.п. проскальзывание /")
+    .replace("bps maximum", "б.п. максимум")
+    .replace("positions including candidate", "позиций вместе с новой")
+    .replace("required /", "требуется /")
+    .replace("available", "доступно")
+    .replace("maximum", "максимум")
+    .replace("limit", "лимит")
+    .replace("minimum after costs", "минимум после издержек");
+  const staticReasons: Record<string, [string, string]> = {
+    "account-input": ["Данные счёта и открытых позиций заполнены корректно", "Заполните корректно капитал, маржу, результаты и серию убытков"],
+    "execution-plan": ["Вход, стоп и цель образуют корректный план сделки", "На графике пока нет корректного входа, стопа или цели"],
+    "profitability-filter": ["Сценарий прошёл независимую проверку статистики", "Сценарий не прошёл проверку статистики прибыльности"],
+    "data-quality": ["Критические рыночные данные актуальны", "Критические рыночные данные устарели, неполны или недоступны"],
+  };
+  const staticReason = staticReasons[gate.gate];
+  return { stage: labels[gate.gate] ?? gate.gate, reason: staticReason ? staticReason[gate.passed ? 0 : 1] : numericReason };
+}
+
 export function RiskView({ draft, onChange, decision, locale = "en" }: { draft: RiskAccountDraft; onChange: (field: keyof RiskAccountDraft, value: string) => void; decision: RiskDecision | null; locale?: "en" | "ru" }) {
   const ru = locale === "ru";
-  const fields: Array<{ key: keyof RiskAccountDraft; label: string; placeholder: string; step?: string }> = [
-    { key: "equity", label: "CURRENT EQUITY", placeholder: "real account value", step: "0.01" },
-    { key: "peakEquity", label: "PEAK EQUITY", placeholder: "peak account value", step: "0.01" },
-    { key: "availableMargin", label: "AVAILABLE MARGIN", placeholder: "free margin", step: "0.01" },
-    { key: "leverage", label: "LEVERAGE", placeholder: "1–5", step: "0.1" },
-    { key: "maintenanceMarginPercent", label: "MAINTENANCE MARGIN %", placeholder: "e.g. 0.5", step: "0.01" },
-    { key: "dailyPnl", label: "DAILY PNL", placeholder: "negative for loss", step: "0.01" },
-    { key: "weeklyPnl", label: "WEEKLY PNL", placeholder: "negative for loss", step: "0.01" },
-    { key: "consecutiveLosses", label: "CONSECUTIVE LOSSES", placeholder: "0", step: "1" },
-    { key: "observedSlippageBps", label: "OBSERVED SLIPPAGE BPS", placeholder: "measured execution", step: "0.01" },
+  type RiskField = {
+    key: keyof RiskAccountDraft;
+    label: string;
+    source: string;
+    hint: string;
+    placeholder: string;
+    unit: string;
+    step?: string;
+    min?: string;
+    max?: string;
+  };
+  const groups: Array<{ title: string; description: string; fields: RiskField[] }> = [
+    {
+      title: ru ? "1. Состояние счёта" : "1. Account state",
+      description: ru ? "Перепишите текущие значения из раздела Активы → Единый торговый аккаунт Bybit." : "Copy the current values from Bybit Assets → Unified Trading Account.",
+      fields: [
+        { key: "equity", label: ru ? "Текущий капитал" : "Current equity", source: ru ? "Bybit: Total Equity" : "Bybit: Total Equity", hint: ru ? "Полная текущая стоимость счёта с учётом открытых позиций." : "Current total account value including open positions.", placeholder: "10 000", unit: "USDT", step: "0.01", min: "0.01" },
+        { key: "peakEquity", label: ru ? "Максимум капитала" : "Peak equity", source: ru ? "Ваш максимум за всё время" : "Your all-time account high", hint: ru ? "Наибольшее значение капитала, которого достигал этот счёт. Не может быть ниже текущего капитала." : "Highest equity this account has reached. It cannot be below current equity.", placeholder: "10 500", unit: "USDT", step: "0.01", min: "0.01" },
+        { key: "availableMargin", label: ru ? "Доступно для новых позиций" : "Available margin", source: ru ? "Bybit: Available Balance" : "Bybit: Available Balance", hint: ru ? "Свободные средства, которые биржа разрешает использовать для новой позиции." : "Free funds the exchange permits for a new position.", placeholder: "8 200", unit: "USDT", step: "0.01", min: "0" },
+      ],
+    },
+    {
+      title: ru ? "2. Параметры позиции" : "2. Position settings",
+      description: ru ? "Укажите настройки выбранного инструмента и фактическое качество исполнения ордеров." : "Enter the selected instrument settings and actual execution quality.",
+      fields: [
+        { key: "leverage", label: ru ? "Кредитное плечо" : "Leverage", source: ru ? "Bybit: плечо выбранной монеты" : "Bybit: selected symbol leverage", hint: ru ? "Например, при плече 3× введите 3. Модуль допускает не более 5×." : "For 3× leverage enter 3. The risk module permits no more than 5×.", placeholder: "3", unit: "×", step: "0.1", min: "1", max: "5" },
+        { key: "maintenanceMarginPercent", label: ru ? "Поддерживающая маржа" : "Maintenance margin", source: ru ? "Bybit: позиция → MMR" : "Bybit position details: MMR", hint: ru ? "Введите именно процент. Если биржа показывает 0,5%, введите 0,5, а не 0,005." : "Enter the displayed percentage. If Bybit shows 0.5%, enter 0.5, not 0.005.", placeholder: "0,5", unit: "%", step: "0.01", min: "0", max: "99.99" },
+        { key: "observedSlippageBps", label: ru ? "Среднее проскальзывание" : "Observed slippage", source: ru ? "По последним исполненным ордерам" : "From recent filled orders", hint: ru ? "Разница между ожидаемой и фактической ценой. 1 б.п. = 0,01%. Для 0,03% введите 3." : "Difference between expected and fill price. 1 bp = 0.01%. For 0.03% enter 3.", placeholder: "2", unit: ru ? "б.п." : "bp", step: "0.01", min: "0" },
+      ],
+    },
+    {
+      title: ru ? "3. Результаты и серия убытков" : "3. P&L and loss streak",
+      description: ru ? "Прибыль вводите со знаком плюс, убыток — со знаком минус. Если сделок не было, введите 0." : "Enter profit as positive and loss as negative. Enter 0 if there were no trades.",
+      fields: [
+        { key: "dailyPnl", label: ru ? "Результат за сегодня" : "Today's P&L", source: ru ? "Bybit: P&L за текущий день" : "Bybit: current-day P&L", hint: ru ? "Чистый результат всего счёта за сегодня. Пример убытка: −120." : "Net account result today. Loss example: −120.", placeholder: "-120", unit: "USDT", step: "0.01" },
+        { key: "weeklyPnl", label: ru ? "Результат за 7 дней" : "7-day P&L", source: ru ? "Bybit: P&L за последние 7 дней" : "Bybit: P&L for the last 7 days", hint: ru ? "Чистый результат всего счёта за последние семь дней." : "Net account result over the last seven days.", placeholder: "350", unit: "USDT", step: "0.01" },
+        { key: "consecutiveLosses", label: ru ? "Убытков подряд" : "Consecutive losses", source: ru ? "По журналу закрытых сделок" : "From your closed-trade journal", hint: ru ? "Количество последних убыточных сделок без прибыльной сделки между ними. Если последняя сделка прибыльная — 0." : "Number of latest losing trades without a winning trade between them. Enter 0 after a win.", placeholder: "0", unit: ru ? "сделок" : "trades", step: "1", min: "0" },
+      ],
+    },
   ];
+  const requiredKeys = groups.flatMap((group) => group.fields.map((field) => field.key));
+  const completed = requiredKeys.filter((key) => draft[key].trim() !== "").length;
+  const needsLossTime = Number(draft.consecutiveLosses) >= 3;
+  const accountComplete = completed === requiredKeys.length && (!needsLossTime || Boolean(draft.lastLossAt));
   return <section className="feature-view">
-    <div className="view-heading"><div><small>{ru ? "НЕЗАВИСИМЫЙ РИСК-МОДУЛЬ" : "INDEPENDENT RISK ENGINE"}</small><h2>{ru ? "Снимок риска реального счёта" : "Real account risk snapshot"}</h2><p>{ru ? "Введите актуальные данные счёта. Симулируемые позиции браузера включены; внешние позиции передаются через risk API." : "No default capital is invented. Complete the current account snapshot; browser paper positions are included, while external positions must be supplied through the risk API."}</p></div><span className={`verdict verdict-${decision?.allowed ? "pass" : "reject"}`}>{decision?.status ?? (ru ? "НУЖНЫ ДАННЫЕ" : "INPUT REQUIRED")}</span></div>
-    <div className="risk-form">{fields.map((field) => <label key={field.key}><small>{field.label}</small><input type="number" inputMode="decimal" step={field.step ?? "any"} value={draft[field.key]} placeholder={field.placeholder} onChange={(event) => onChange(field.key, event.target.value)} /></label>)}<label><small>LAST LOSS TIME</small><input type="datetime-local" value={draft.lastLossAt} onChange={(event) => onChange("lastLossAt", event.target.value)} /></label></div>
-    {decision ? <><div className="signal-plan historical"><Metric label="MONETARY RISK" value={decision.calculations.monetaryRisk.toFixed(2)} /><Metric label="POSITION SIZE" value={decision.calculations.positionSize.toFixed(6)} /><Metric label="NOTIONAL" value={decision.calculations.positionNotional.toFixed(2)} /><Metric label="NET PROFIT / LOSS" value={`${decision.calculations.expectedNetProfit.toFixed(2)} / -${decision.calculations.expectedNetLoss.toFixed(2)}`} /><Metric label="TOTAL EXPOSURE" value={`${decision.calculations.totalOpenExposurePercent.toFixed(2)}%`} /><Metric label="ACCOUNT DD" value={`${decision.calculations.accountDrawdownPercent.toFixed(2)}%`} /></div><div className="diagnostic-list">{decision.gates.map((gate) => <DiagnosticRow key={gate.gate} item={{ stage: gate.gate, passed: gate.passed, reason: gate.reason }} />)}</div></> : <EmptyState text="Risk remains blocked until every real account field and an executable candidate are available." />}
-    <p className="method-note">This calculator does not place orders. Leverage changes margin and liquidation distance, never the allowed monetary risk.</p>
+    <div className="view-heading risk-heading"><div><small>{ru ? "КАЛЬКУЛЯТОР БЕЗОПАСНОГО РАЗМЕРА ПОЗИЦИИ" : "SAFE POSITION SIZE CALCULATOR"}</small><h2>{ru ? "Риск перед входом в сделку" : "Pre-trade risk check"}</h2><p>{ru ? "Заполните три блока данными реального счёта. Программа сама возьмёт вход, стоп и цель с графика и рассчитает допустимый размер позиции." : "Complete the three blocks with real account data. The program takes entry, stop and target from the chart and calculates an allowed position size."}</p></div><span className={`verdict verdict-${decision?.allowed ? "pass" : "reject"}`}>{decision ? (ru ? (decision.allowed ? "СДЕЛКА ДОПУСТИМА" : "ВХОД ЗАБЛОКИРОВАН") : decision.status) : accountComplete ? (ru ? "ОЖИДАНИЕ СИГНАЛА" : "WAITING FOR SETUP") : `${completed}/${requiredKeys.length} ${ru ? "ПОЛЕЙ" : "FIELDS"}`}</span></div>
+    <div className="risk-guide" role="note"><strong>{ru ? "Что произойдёт после заполнения" : "What happens after completion"}</strong><span>{ru ? "Когда на графике появится исполнимый торговый сценарий, ниже автоматически отобразятся риск в USDT, объём позиции и причины разрешения или блокировки входа." : "When an executable chart setup appears, monetary risk, position size and approval or blocking reasons appear below automatically."}</span></div>
+    <div className="risk-sections">{groups.map((group) => <fieldset className="risk-section" key={group.title}><legend>{group.title}</legend><p>{group.description}</p><div className="risk-form">{group.fields.map((field) => {
+      const helpId = `risk-help-${field.key}`;
+      return <label className={draft[field.key].trim() ? "risk-field risk-field-complete" : "risk-field"} key={field.key}><span className="risk-field-title"><b>{field.label}</b><em>{field.unit}</em></span><small>{field.source}</small><span className="risk-input-wrap"><input aria-describedby={helpId} aria-label={`${field.label}, ${field.unit}`} type="number" inputMode="decimal" required step={field.step ?? "any"} min={field.min} max={field.max} value={draft[field.key]} placeholder={field.placeholder} onChange={(event) => onChange(field.key, event.target.value)} /><i>{field.unit}</i></span><span className="risk-field-help" id={helpId}>{field.hint}</span></label>;
+    })}</div></fieldset>)}</div>
+    <fieldset className={`risk-section risk-loss-time ${needsLossTime ? "risk-loss-time-required" : ""}`}><legend>{ru ? "Время последнего убытка" : "Last loss time"}</legend><p>{ru ? "Обязательно только при трёх и более убытках подряд — это включает защитную паузу после серии потерь." : "Required only after three or more consecutive losses to enforce the loss-streak cooldown."}</p><label className="risk-field"><span className="risk-field-title"><b>{ru ? "Когда закрылась последняя убыточная сделка" : "When the latest losing trade closed"}</b><em>{needsLossTime ? (ru ? "обязательно" : "required") : (ru ? "необязательно" : "optional")}</em></span><input aria-label={ru ? "Время последнего убытка" : "Last loss time"} type="datetime-local" required={needsLossTime} value={draft.lastLossAt} onChange={(event) => onChange("lastLossAt", event.target.value)} /><span className="risk-field-help">{needsLossTime ? (ru ? "Укажите дату и время из истории закрытых ордеров Bybit." : "Use the date and time from Bybit closed order history.") : (ru ? "Можно оставить пустым, пока убытков подряд меньше трёх." : "May be left empty while the loss streak is below three.")}</span></label></fieldset>
+    {decision ? <><h3 className="risk-results-title">{ru ? "Расчёт для текущего сигнала" : "Current setup calculation"}</h3><div className="signal-plan historical risk-results"><Metric label={ru ? "РИСК В СДЕЛКЕ" : "MONETARY RISK"} value={`${decision.calculations.monetaryRisk.toFixed(2)} USDT`} /><Metric label={ru ? "ОБЪЁМ ПОЗИЦИИ" : "POSITION SIZE"} value={decision.calculations.positionSize.toFixed(6)} /><Metric label={ru ? "СТОИМОСТЬ ПОЗИЦИИ" : "NOTIONAL"} value={`${decision.calculations.positionNotional.toFixed(2)} USDT`} /><Metric label={ru ? "ПРИБЫЛЬ / УБЫТОК" : "NET PROFIT / LOSS"} value={`${decision.calculations.expectedNetProfit.toFixed(2)} / -${decision.calculations.expectedNetLoss.toFixed(2)} USDT`} /><Metric label={ru ? "ОБЩАЯ НАГРУЗКА" : "TOTAL EXPOSURE"} value={`${decision.calculations.totalOpenExposurePercent.toFixed(2)}%`} /><Metric label={ru ? "ПРОСАДКА СЧЁТА" : "ACCOUNT DD"} value={`${decision.calculations.accountDrawdownPercent.toFixed(2)}%`} /></div><div className="diagnostic-list">{decision.gates.map((gate) => <DiagnosticRow key={gate.gate} locale={locale} item={{ ...localizedRiskGate(gate, ru), passed: gate.passed }} />)}</div></> : <div className="risk-waiting"><strong>{accountComplete ? (ru ? "Данные счёта заполнены" : "Account data complete") : (ru ? "Сначала заполните все обязательные поля" : "Complete all required fields first")}</strong><span>{accountComplete ? (ru ? "Расчёт появится автоматически, когда программа найдёт подходящий вход со стопом и целью." : "The calculation appears automatically when the program finds a valid entry, stop and target.") : (ru ? `Заполнено ${completed} из ${requiredKeys.length}. Пустые поля отмечены без зелёной точки.` : `${completed} of ${requiredKeys.length} fields completed.`)}</span></div>}
+    <p className="method-note">{ru ? "Калькулятор не размещает ордера и не гарантирует прибыль. Плечо влияет на требуемую маржу и цену ликвидации, но не увеличивает допустимый денежный риск." : "This calculator does not place orders or guarantee profit. Leverage changes margin and liquidation distance, never the allowed monetary risk."}</p>
   </section>;
 }
 
@@ -284,8 +365,8 @@ export function DataHealthView({ market, streamStatus, orderBookHealth, locale =
   );
 }
 
-function DiagnosticRow({ item }: { item: PipelineStage }) {
-  return <div className="diagnostic-row"><span className={item.passed ? "gate-pass" : "gate-fail"}>{item.passed ? "PASS" : "FAIL"}</span><strong>{item.stage}</strong><p>{item.reason}</p></div>;
+function DiagnosticRow({ item, locale = "en" }: { item: PipelineStage; locale?: "en" | "ru" }) {
+  return <div className="diagnostic-row"><span className={item.passed ? "gate-pass" : "gate-fail"}>{item.passed ? (locale === "ru" ? "OK" : "PASS") : (locale === "ru" ? "СТОП" : "FAIL")}</span><strong>{item.stage}</strong><p>{item.reason}</p></div>;
 }
 
 function EmptyState({ text }: { text: string }) {
