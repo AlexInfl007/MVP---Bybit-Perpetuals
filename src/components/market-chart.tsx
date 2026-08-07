@@ -16,6 +16,7 @@ import {
   type IPriceLine,
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
+  type Logical,
   type MouseEventParams,
   type Time,
   type UTCTimestamp,
@@ -33,8 +34,9 @@ import type { OrderFlowBar, OrderFlowMode } from "@/lib/order-flow-engine";
 import type { TrackedWhalePosition, WhaleTrackerSettings, WhaleTrackerSnapshot } from "@/lib/whale-tracker-engine";
 import { restoreChartLogicalRange } from "@/lib/chart-viewport";
 import { heatmapIntensity, type LiquidityHeatmapFrame } from "@/lib/liquidity-heatmap";
+import { analyzeElliottWaves, type ElliottAnalysis, type ElliottWavePoint } from "@/lib/elliott-wave";
 
-type LayerKey = "signals" | "liquidity" | "heatmap" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker";
+type LayerKey = "signals" | "liquidity" | "heatmap" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker" | "elliottWaves";
 const layerLabels: Record<LayerKey, string> = {
   signals: "Signals",
   liquidity: "Estimated liquidity",
@@ -47,6 +49,7 @@ const layerLabels: Record<LayerKey, string> = {
   higherTimeframes: "Higher TF levels",
   orderFlow: "ORDER FLOW PRESSURE",
   whaleTracker: "WHALE TRACKER",
+  elliottWaves: "Волны Эллиотта",
 };
 const defaultLayers: Record<LayerKey, boolean> = {
   signals: true,
@@ -60,13 +63,14 @@ const defaultLayers: Record<LayerKey, boolean> = {
   higherTimeframes: false,
   orderFlow: false,
   whaleTracker: false,
+  elliottWaves: true,
 };
 const chartPresets: Record<"clean" | "flow" | "research", Record<LayerKey, boolean>> = {
   clean: { ...defaultLayers },
   flow: { ...defaultLayers, liquidity: false, heatmap: true, orderFlow: true },
-  research: { signals: true, liquidity: true, heatmap: true, swings: true, openInterest: true, volume: true, funding: true, structure: true, higherTimeframes: true, orderFlow: true, whaleTracker: true },
+  research: { signals: true, liquidity: true, heatmap: true, swings: true, openInterest: true, volume: true, funding: true, structure: true, higherTimeframes: true, orderFlow: true, whaleTracker: true, elliottWaves: true },
 };
-const CHART_LAYER_STORAGE = "axiom-flow:chart-layers:v3";
+const CHART_LAYER_STORAGE = "axiom-flow:chart-layers:v4";
 
 type HistoryPayload = {
   candles: Candle[];
@@ -113,8 +117,11 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const orderFlowSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
+  const elliottCanvasRef = useRef<HTMLCanvasElement>(null);
   const heatmapFramesRef = useRef<LiquidityHeatmapFrame[]>([]);
   const heatmapVisibleRef = useRef(true);
+  const elliottAnalysisRef = useRef<ElliottAnalysis | null>(null);
+  const elliottVisibleRef = useRef(true);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const liveLineRef = useRef<IPriceLine | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
@@ -195,6 +202,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     return buildCandleDecisionSnapshot(candles, index, interval, market);
   }, [candles, inspectedTimestamp, interval, market]);
   const structureEvents = useMemo(() => detectMarketStructure(candles).slice(-18), [candles]);
+  const elliottAnalysis = useMemo(() => analyzeElliottWaves(candles), [candles]);
   const whalePosition = useMemo<TrackedWhalePosition | null>(() => {
     const positions = [whaleTracker?.long, whaleTracker?.short].filter((item): item is TrackedWhalePosition => Boolean(item));
     return positions.sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
@@ -278,6 +286,101 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     }
   }, []);
 
+  const drawElliott = useCallback(() => {
+    const canvas = elliottCanvasRef.current;
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const waveAnalysis = elliottAnalysisRef.current;
+    if (!canvas || !chart || !series) return;
+    const bounds = canvas.getBoundingClientRect();
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const width = Math.max(1, Math.floor(bounds.width));
+    const height = Math.max(1, Math.floor(bounds.height));
+    if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio)) {
+      canvas.width = Math.floor(width * ratio);
+      canvas.height = Math.floor(height * ratio);
+    }
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+    if (!elliottVisibleRef.current || !waveAnalysis) return;
+    context.lineCap = "round";
+    context.lineJoin = "round";
+    context.font = "bold 10px Consolas, monospace";
+    const coordinate = (point: Pick<ElliottWavePoint, "time" | "price">) => {
+      const x = chart.timeScale().timeToCoordinate(Math.floor(point.time / 1_000) as UTCTimestamp);
+      const y = series.priceToCoordinate(point.price);
+      return x === null || y === null ? null : { x, y };
+    };
+    const label = (text: string, x: number, y: number, high: boolean, projected = false) => {
+      if (x < -30 || x > width + 30 || y < -30 || y > height + 30) return;
+      const labelY = high ? y - 15 : y + 16;
+      const textWidth = context.measureText(text).width;
+      context.fillStyle = projected ? "rgba(31,27,18,.94)" : "rgba(10,13,20,.94)";
+      context.fillRect(x - textWidth / 2 - 4, labelY - 9, textWidth + 8, 15);
+      context.strokeStyle = projected ? "rgba(244,201,93,.75)" : "rgba(169,149,255,.65)";
+      context.strokeRect(x - textWidth / 2 - 4, labelY - 9, textWidth + 8, 15);
+      context.fillStyle = projected ? "#f4c95d" : "#e1d9ff";
+      context.fillText(text, x - textWidth / 2, labelY + 2);
+    };
+    const drawPath = (points: ElliottWavePoint[], color: string, alpha: number, prefix = "") => {
+      const plotted: Array<{ point: ElliottWavePoint; xy: { x: number; y: number } }> = [];
+      for (const point of points) {
+        const xy = coordinate(point);
+        if (xy) plotted.push({ point, xy: { x: Number(xy.x), y: Number(xy.y) } });
+      }
+      if (plotted.length < 2) return;
+      context.save();
+      context.globalAlpha = alpha;
+      context.strokeStyle = color;
+      context.lineWidth = 2;
+      context.setLineDash([]);
+      context.beginPath();
+      plotted.forEach(({ xy }, index) => index ? context.lineTo(xy.x, xy.y) : context.moveTo(xy.x, xy.y));
+      context.stroke();
+      for (const { point, xy } of plotted) {
+        context.fillStyle = color;
+        context.beginPath();
+        context.arc(xy.x, xy.y, 3, 0, Math.PI * 2);
+        context.fill();
+        label(`${prefix}${point.label}`, xy.x, xy.y, point.type === "HIGH");
+      }
+      context.restore();
+    };
+    waveAnalysis.patterns.forEach((pattern, index) => drawPath(pattern.points, pattern.direction === "BULLISH" ? "#35d6a3" : "#ff7892", .48 + index / Math.max(1, waveAnalysis.patterns.length) * .42));
+    if (waveAnalysis.developing) drawPath(waveAnalysis.developing.points, "#b59cff", .95, "~");
+    const projection = waveAnalysis.projection;
+    if (!projection) return;
+    const anchorX = chart.timeScale().timeToCoordinate(Math.floor(projection.anchorTime / 1_000) as UTCTimestamp);
+    const anchorY = series.priceToCoordinate(projection.anchorPrice);
+    if (anchorX === null || anchorY === null) return;
+    const plottedProjection: Array<{ point: typeof projection.points[number]; x: number; y: number }> = [];
+    for (const point of projection.points) {
+      const x = chart.timeScale().logicalToCoordinate(Math.max(0, candlesRef.current.length - 1 + point.barsAhead) as Logical);
+      const y = series.priceToCoordinate(point.price);
+      if (x !== null && y !== null) plottedProjection.push({ point, x: Number(x), y: Number(y) });
+    }
+    if (!plottedProjection.length) return;
+    context.save();
+    context.strokeStyle = "#f4c95d";
+    context.fillStyle = "rgba(244,201,93,.07)";
+    context.lineWidth = 2;
+    context.setLineDash([6, 5]);
+    context.beginPath();
+    context.moveTo(anchorX, anchorY);
+    for (const item of plottedProjection) context.lineTo(item.x, item.y);
+    context.stroke();
+    context.setLineDash([]);
+    for (const item of plottedProjection) {
+      context.beginPath();
+      context.arc(item.x, item.y, 4, 0, Math.PI * 2);
+      context.fill();
+      label(item.point.label, item.x, item.y, item.point.price >= projection.anchorPrice, true);
+    }
+    context.restore();
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
     loadingRef.current = true;
@@ -343,6 +446,8 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     orderFlowSeriesRef.current = orderFlow;
     markersRef.current = createSeriesMarkers(series, []);
     const visibleHandler = (range: { from: number; to: number } | null) => {
+      window.requestAnimationFrame(drawElliott);
+      window.requestAnimationFrame(drawHeatmap);
       if (range && range.from < 60) loadOlderEvent();
       if (range && viewportSaveTimerRef.current === null) viewportSaveTimerRef.current = window.setTimeout(() => {
         viewportSaveTimerRef.current = null;
@@ -377,7 +482,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       markersRef.current = null;
       liveLineRef.current = null;
     };
-  }, []);
+  }, [drawElliott, drawHeatmap]);
 
   useEffect(() => {
     const canvas = heatmapCanvasRef.current;
@@ -388,11 +493,27 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   }, [drawHeatmap]);
 
   useEffect(() => {
+    const canvas = elliottCanvasRef.current;
+    if (!canvas) return;
+    const observer = new ResizeObserver(drawElliott);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [drawElliott]);
+
+  useEffect(() => {
     heatmapFramesRef.current = liquidityHeatmap;
     heatmapVisibleRef.current = layers.heatmap;
     const frame = window.requestAnimationFrame(drawHeatmap);
     return () => window.cancelAnimationFrame(frame);
   }, [drawHeatmap, layers.heatmap, liquidityHeatmap]);
+
+  useEffect(() => {
+    elliottAnalysisRef.current = elliottAnalysis;
+    elliottVisibleRef.current = layers.elliottWaves;
+    chartRef.current?.timeScale().applyOptions({ rightOffsetPixels: layers.elliottWaves && elliottAnalysis.projection ? 168 : 64 });
+    const frame = window.requestAnimationFrame(drawElliott);
+    return () => window.cancelAnimationFrame(frame);
+  }, [drawElliott, elliottAnalysis, layers.elliottWaves]);
 
   useEffect(() => {
     chartRef.current?.applyOptions({ crosshair: { mode: magnetCrosshair ? CrosshairMode.Magnet : CrosshairMode.Normal } });
@@ -623,6 +744,11 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     event.preventDefault();
   };
 
+  const latestElliottPattern = elliottAnalysis.patterns.at(-1) ?? null;
+  const elliottDirection = elliottAnalysis.developing?.direction ?? latestElliottPattern?.direction ?? null;
+  const elliottConfidence = elliottAnalysis.developing?.confidence ?? latestElliottPattern?.confidence ?? 0;
+  const projectionLabels = elliottAnalysis.projection?.points.map((point) => `${point.label} ${formatPrice(point.price)}`).join(" · ") ?? "проекция недоступна";
+
   return (
     <div className="pro-chart" ref={shellRef} tabIndex={0} onKeyDown={handleKeyboard}>
       <div className="chart-toolbar">
@@ -678,7 +804,14 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       <div className="chart-canvas-wrap">
         <div className="chart-canvas" ref={containerRef} aria-label={`${symbol} ${interval} minute interactive candlestick chart`} />
         <canvas className="liquidity-heatmap-canvas" ref={heatmapCanvasRef} aria-hidden="true" />
+        <canvas className="elliott-wave-canvas" ref={elliottCanvasRef} aria-hidden="true" />
         {layers.heatmap ? <span className="heatmap-legend">LIVE L50 HEATMAP · {liquidityHeatmap.length}s · SESSION ONLY</span> : null}
+        {layers.elliottWaves ? <div className={`elliott-wave-legend ${elliottDirection?.toLowerCase() ?? "neutral"}`} aria-live="polite">
+          <div><b>ВОЛНЫ ЭЛЛИОТТА</b><span>{elliottAnalysis.status === "DEVELOPING" ? "формируется" : elliottAnalysis.status === "IMPULSE_COMPLETE" ? "импульс завершён" : elliottAnalysis.status === "CORRECTION_COMPLETE" ? "коррекция завершена" : "валидная структура не найдена"}</span></div>
+          {elliottDirection ? <strong>{elliottDirection === "BULLISH" ? "ВОСХОДЯЩИЙ СЧЁТ" : "НИСХОДЯЩИЙ СЧЁТ"} · {elliottConfidence}%</strong> : <strong>ОЖИДАНИЕ ПОДТВЕРЖДЁННЫХ ЭКСТРЕМУМОВ</strong>}
+          <small>{projectionLabels}</small>
+          {elliottAnalysis.projection ? <em>Отмена сценария: {formatPrice(elliottAnalysis.projection.invalidationPrice)} · пунктир = сценарий, не прогноз</em> : <em>Разметка строится только по подтверждённым закрытым свечам</em>}
+        </div> : null}
       </div>
       {layers.orderFlow && (
         <div className="aofp-pane-label" aria-live="polite">
