@@ -21,7 +21,23 @@ test("Elliott impulse accepts a canonical bullish 0-5 structure and records Fibo
   assert.deepEqual(result.points.map((point) => point.label), ["0", "1", "2", "3", "4", "5"]);
   assert.equal(result.ratios.wave2, 0.6);
   assert.equal(result.ratios.wave3, 1.6);
+  assert.equal(result.variant, "STANDARD_IMPULSE");
   assert.ok(result.confidence >= 64);
+});
+
+test("Elliott impulse accepts only a bounded truncated fifth after a strong third wave", () => {
+  const truncated = evaluateElliottImpulse([
+    pivot(0, 100, "LOW"), pivot(5, 110, "HIGH"), pivot(9, 104, "LOW"),
+    pivot(16, 125, "HIGH"), pivot(21, 114, "LOW"), pivot(27, 123, "HIGH"),
+  ]);
+  const excessiveFailure = evaluateElliottImpulse([
+    pivot(0, 100, "LOW"), pivot(5, 110, "HIGH"), pivot(9, 104, "LOW"),
+    pivot(16, 125, "HIGH"), pivot(21, 114, "LOW"), pivot(27, 116, "HIGH"),
+  ]);
+  assert.ok(truncated);
+  assert.equal(truncated.variant, "TRUNCATED_FIFTH_CANDIDATE");
+  assert.match(truncated.rules.at(-1)!, /truncation candidate/);
+  assert.equal(excessiveFailure, null);
 });
 
 test("Elliott impulse rejects wave 2 origin breaks and wave 4 overlap", () => {
@@ -68,5 +84,15 @@ test("confirmed pivots are causal and a completed historical impulse creates an 
   assert.equal(analysis.patterns.at(-1)?.status, "IMPULSE_COMPLETE");
   assert.equal(analysis.projection?.source, "POST_IMPULSE_CORRECTION");
   assert.deepEqual(analysis.projection?.points.map((point) => point.label), ["A?", "B?", "C?"]);
+  assert.ok(analysis.projection?.points.every((point) => point.priceLow <= point.price && point.price <= point.priceHigh));
   assert.ok((analysis.projection?.confidence ?? 100) < analysis.patterns.at(-1)!.confidence);
+});
+
+test("confirmed A and B pivots are preserved and only the remaining C target zone is projected", () => {
+  const prices = interpolate([104, 100, 110, 104, 120, 113, 126, 118, 123, 121], 6);
+  const analysis = analyzeElliottWaves(candlesFromPrices(prices), { pivotRadius: 2, minimumAtrMove: .25 });
+  assert.equal(analysis.projection?.source, "POST_IMPULSE_CORRECTION");
+  assert.deepEqual(analysis.projection?.confirmedPoints.map((point) => point.label), ["A", "B"]);
+  assert.deepEqual(analysis.projection?.points.map((point) => point.label), ["C?"]);
+  assert.ok(analysis.projection!.points[0].priceHigh > analysis.projection!.points[0].priceLow);
 });

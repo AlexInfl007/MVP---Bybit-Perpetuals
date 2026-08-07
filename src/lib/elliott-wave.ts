@@ -16,6 +16,7 @@ export type ElliottPattern = {
   status: "IMPULSE_COMPLETE" | "CORRECTION_COMPLETE";
   points: ElliottWavePoint[];
   confidence: number;
+  variant: "STANDARD_IMPULSE" | "TRUNCATED_FIFTH_CANDIDATE";
   confirmationTime: number;
   invalidationPrice: number;
   ratios: { wave2: number; wave3: number; wave4: number; wave5: number };
@@ -29,13 +30,20 @@ export type ElliottDevelopingWave = {
   invalidationPrice: number;
 };
 
-export type ElliottProjectionPoint = { label: "1?" | "2?" | "3?" | "4?" | "5?" | "A?" | "B?" | "C?"; price: number; barsAhead: number };
+export type ElliottProjectionPoint = {
+  label: "1?" | "2?" | "3?" | "4?" | "5?" | "A?" | "B?" | "C?";
+  price: number;
+  priceLow: number;
+  priceHigh: number;
+  barsAhead: number;
+};
 export type ElliottProjection = {
   source: "DEVELOPING_IMPULSE" | "POST_IMPULSE_CORRECTION" | "POST_CORRECTION_IMPULSE";
   direction: ElliottDirection;
   anchorTime: number;
   anchorPrice: number;
   points: ElliottProjectionPoint[];
+  confirmedPoints: ElliottWavePoint[];
   invalidationPrice: number;
   confidence: number;
 };
@@ -122,16 +130,19 @@ export function evaluateElliottImpulse(points: ElliottPivot[]): ElliottPattern |
   const wave5BreaksWave3 = advance(points[3].price, points[5].price) > 0;
   const wave3NotShortest = wave3 >= Math.min(wave1, wave5);
   const ratiosPlausible = wave2 >= .1 && wave2 <= .95 && wave3Ratio >= .8 && wave4 >= .08 && wave4 <= .78 && wave5Ratio >= .2;
+  const truncationGap = Math.max(0, advance(points[5].price, points[3].price));
+  const truncatedFifthCandidate = !wave5BreaksWave3 && wave3Ratio >= 1.4 && truncationGap <= wave1 * .5;
   const path = points.slice(1).reduce((sum, point, index) => sum + Math.abs(point.price - points[index].price), 0);
   const efficiency = Math.abs(points[5].price - points[0].price) / Math.max(path, Number.EPSILON);
-  if (!wave2HoldsOrigin || !wave3BreaksWave1 || !wave4DoesNotOverlap || !wave5BreaksWave3 || !wave3NotShortest || !ratiosPlausible || efficiency < .2) return null;
+  if (!wave2HoldsOrigin || !wave3BreaksWave1 || !wave4DoesNotOverlap || (!wave5BreaksWave3 && !truncatedFifthCandidate) || !wave3NotShortest || !ratiosPlausible || efficiency < .2) return null;
   const confidence = Math.round(clamp(
     58 +
     fibonacciFit(wave2, [.382, .5, .618, .786], .28) * 9 +
     fibonacciFit(wave3Ratio, [1, 1.618, 2.618], .72) * 11 +
     fibonacciFit(wave4, [.236, .382, .5], .24) * 8 +
     fibonacciFit(wave5Ratio, [.382, .618, 1, 1.618], .42) * 7 +
-    clamp(efficiency, 0, 1) * 5,
+    clamp(efficiency, 0, 1) * 5 -
+    (truncatedFifthCandidate ? 11 : 0),
     0, 96,
   ));
   const labels = ["0", "1", "2", "3", "4", "5"] as const;
@@ -139,12 +150,19 @@ export function evaluateElliottImpulse(points: ElliottPivot[]): ElliottPattern |
     id: `elliott:${points[0].time}:${points[5].time}`,
     direction,
     status: "IMPULSE_COMPLETE",
+    variant: truncatedFifthCandidate ? "TRUNCATED_FIFTH_CANDIDATE" : "STANDARD_IMPULSE",
     points: points.map((point, index) => ({ ...point, label: labels[index] })),
     confidence,
     confirmationTime: points[5].confirmedAt,
     invalidationPrice: points[0].price,
     ratios: { wave2, wave3: wave3Ratio, wave4, wave5: wave5Ratio },
-    rules: ["wave 2 holds wave 0", "wave 3 exceeds wave 1", "wave 4 does not overlap wave 1", "wave 3 is not shortest", "wave 5 exceeds wave 3"],
+    rules: [
+      "wave 2 holds wave 0",
+      "wave 3 exceeds wave 1",
+      "wave 4 does not overlap wave 1",
+      "wave 3 is not shortest",
+      truncatedFifthCandidate ? "wave 5 is a bounded truncation candidate after an extended wave 3" : "wave 5 exceeds wave 3",
+    ],
   };
 }
 
@@ -215,7 +233,13 @@ function median(values: number[]) {
   return sorted.length ? sorted[Math.floor(sorted.length / 2)] : 6;
 }
 
-function buildProjection(candles: Candle[], pattern: ElliottPattern | null, developing: ElliottDevelopingWave | null): ElliottProjection | null {
+function projectionPoint(label: ElliottProjectionPoint["label"], firstPrice: number, secondPrice: number, barsAhead: number): ElliottProjectionPoint {
+  const priceLow = Math.min(firstPrice, secondPrice);
+  const priceHigh = Math.max(firstPrice, secondPrice);
+  return { label, price: (priceLow + priceHigh) / 2, priceLow, priceHigh, barsAhead };
+}
+
+function buildProjection(candles: Candle[], pattern: ElliottPattern | null, developing: ElliottDevelopingWave | null, pivots: ElliottPivot[]): ElliottProjection | null {
   const lastCandle = candles.at(-1);
   if (!lastCandle) return null;
   const patternEnd = pattern?.points.at(-1)?.index ?? -1;
@@ -228,20 +252,21 @@ function buildProjection(candles: Candle[], pattern: ElliottPattern | null, deve
     const spacing = clamp(Math.round(median(durations)), 3, 8);
     const projected: ElliottProjectionPoint[] = [];
     if (points.length === 3) {
-      const wave3 = points[2].price + sign * wave1 * 1.618;
-      const wave4 = wave3 - sign * wave1 * .618;
-      projected.push({ label: "3?", price: wave3, barsAhead: spacing }, { label: "4?", price: wave4, barsAhead: spacing * 2 }, { label: "5?", price: wave4 + sign * wave1 * .618, barsAhead: spacing * 3 });
+      const wave3 = projectionPoint("3?", points[2].price + sign * wave1, points[2].price + sign * wave1 * 1.618, spacing);
+      const wave3Length = Math.abs(wave3.price - points[2].price);
+      const wave4 = projectionPoint("4?", wave3.price - sign * wave3Length * .5, wave3.price - sign * wave3Length * .236, spacing * 2);
+      projected.push(wave3, wave4, projectionPoint("5?", wave4.price + sign * wave1 * .618, wave4.price + sign * wave1, spacing * 3));
     } else if (points.length === 4) {
       const wave3Length = Math.abs(points[3].price - points[2].price);
-      const wave4 = points[3].price - sign * wave3Length * .382;
-      projected.push({ label: "4?", price: wave4, barsAhead: spacing }, { label: "5?", price: wave4 + sign * wave1 * .618, barsAhead: spacing * 2 });
+      const wave4 = projectionPoint("4?", points[3].price - sign * wave3Length * .5, points[3].price - sign * wave3Length * .236, spacing);
+      projected.push(wave4, projectionPoint("5?", wave4.price + sign * wave1 * .618, wave4.price + sign * wave1, spacing * 2));
     } else {
-      const rawWave5 = points[4].price + sign * wave1 * .618;
-      const minimumWave5 = points[3].price + sign * wave1 * .1;
-      const wave5 = sign * rawWave5 > sign * minimumWave5 ? rawWave5 : minimumWave5;
-      projected.push({ label: "5?", price: wave5, barsAhead: spacing });
+      const truncatedBoundary = points[3].price - sign * wave1 * .25;
+      const minimumAdvance = points[4].price + sign * wave1 * .2;
+      const lowerTarget = sign * truncatedBoundary > sign * minimumAdvance ? truncatedBoundary : minimumAdvance;
+      projected.push(projectionPoint("5?", lowerTarget, points[4].price + sign * wave1, spacing));
     }
-    return { source: "DEVELOPING_IMPULSE", direction: developing.direction, anchorTime: lastCandle.t, anchorPrice: lastCandle.c, points: projected, invalidationPrice: developing.invalidationPrice, confidence: Math.round(developing.confidence * .72) };
+    return { source: "DEVELOPING_IMPULSE", direction: developing.direction, anchorTime: lastCandle.t, anchorPrice: lastCandle.c, points: projected, confirmedPoints: [], invalidationPrice: developing.invalidationPrice, confidence: Math.round(developing.confidence * .72) };
   }
   if (!pattern || lastCandle.t - pattern.confirmationTime > (candles[1]?.t - candles[0]?.t || 1) * 160) return null;
   const sign = directionSign(pattern.direction);
@@ -252,20 +277,42 @@ function buildProjection(candles: Candle[], pattern: ElliottPattern | null, deve
   const spacing = clamp(Math.round(median(durations)), 3, 8);
   if (pattern.status === "CORRECTION_COMPLETE") {
     const correction = pattern.points[8];
-    const wave1 = correction.price + sign * range * .382;
-    const wave2 = wave1 - sign * range * .191;
+    const wave1 = projectionPoint("1?", correction.price + sign * range * .236, correction.price + sign * range * .5, spacing);
+    const wave2 = projectionPoint("2?", wave1.price - sign * range * .25, wave1.price - sign * range * .118, spacing * 2);
     return {
       source: "POST_CORRECTION_IMPULSE", direction: pattern.direction, anchorTime: lastCandle.t, anchorPrice: lastCandle.c,
-      points: [{ label: "1?", price: wave1, barsAhead: spacing }, { label: "2?", price: wave2, barsAhead: spacing * 2 }, { label: "3?", price: wave2 + sign * range * .618, barsAhead: spacing * 3 }],
+      points: [wave1, wave2, projectionPoint("3?", wave2.price + sign * range * .5, wave2.price + sign * range, spacing * 3)],
+      confirmedPoints: [],
       invalidationPrice: correction.price - sign * range * .1, confidence: Math.round(pattern.confidence * .62),
     };
   }
-  const a = fifth.price - sign * range * .382;
-  const b = a + sign * range * .191;
-  const c = fifth.price - sign * range * .618;
+  const tail = pivots.filter((pivot) => pivot.index > fifth.index).slice(0, 2);
+  const expectedA = pattern.direction === "BULLISH" ? "LOW" : "HIGH";
+  const expectedB = pattern.direction === "BULLISH" ? "HIGH" : "LOW";
+  const a = tail[0];
+  const aMove = a && a.type === expectedA ? sign * (fifth.price - a.price) : 0;
+  const validA = Boolean(a && aMove / range >= .1 && aMove / range <= .9);
+  const b = tail[1];
+  const bMove = validA && b && b.type === expectedB ? sign * (b.price - a.price) : 0;
+  const validB = Boolean(validA && b && bMove / aMove >= .15 && bMove / aMove <= 1.25);
+  const confirmedPoints: ElliottWavePoint[] = [];
+  if (validA) confirmedPoints.push({ ...a, label: "A" });
+  if (validB) confirmedPoints.push({ ...b, label: "B" });
+  let points: ElliottProjectionPoint[];
+  if (validB) {
+    points = [projectionPoint("C?", b.price - sign * aMove * 1.618, b.price - sign * aMove * .618, spacing)];
+  } else if (validA) {
+    const projectedB = projectionPoint("B?", a.price + sign * aMove * .382, a.price + sign * aMove * .786, spacing);
+    points = [projectedB, projectionPoint("C?", projectedB.price - sign * aMove * 1.618, projectedB.price - sign * aMove * .618, spacing * 2)];
+  } else {
+    const projectedA = projectionPoint("A?", fifth.price - sign * range * .5, fifth.price - sign * range * .236, spacing);
+    const projectedB = projectionPoint("B?", projectedA.price + sign * Math.abs(fifth.price - projectedA.price) * .382, projectedA.price + sign * Math.abs(fifth.price - projectedA.price) * .786, spacing * 2);
+    points = [projectedA, projectedB, projectionPoint("C?", fifth.price - sign * range * .786, fifth.price - sign * range * .5, spacing * 3)];
+  }
   return {
     source: "POST_IMPULSE_CORRECTION", direction: pattern.direction, anchorTime: lastCandle.t, anchorPrice: lastCandle.c,
-    points: [{ label: "A?", price: a, barsAhead: spacing }, { label: "B?", price: b, barsAhead: spacing * 2 }, { label: "C?", price: c, barsAhead: spacing * 3 }],
+    points,
+    confirmedPoints,
     invalidationPrice: start.price, confidence: Math.round(pattern.confidence * .62),
   };
 }
@@ -287,7 +334,7 @@ export function analyzeElliottWaves(candles: Candle[], options: ElliottOptions =
   const limitedPatterns = patterns.slice(-(options.maximumPatterns ?? 6));
   const latestPattern = limitedPatterns.at(-1) ?? null;
   const developing = developingImpulse(pivots);
-  const projection = buildProjection(candles, latestPattern, developing);
+  const projection = buildProjection(candles, latestPattern, developing, pivots);
   const developingIsNewer = developing && developing.points.at(-1)!.index > (latestPattern?.points.at(-1)?.index ?? -1);
   const status = developingIsNewer ? "DEVELOPING" : latestPattern?.status ?? (pivots.length >= 3 ? "NO_VALID_COUNT" : "INSUFFICIENT_DATA");
   return { pivots, patterns: limitedPatterns, developing: developingIsNewer ? developing : null, projection, status };

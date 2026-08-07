@@ -352,14 +352,20 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     if (waveAnalysis.developing) drawPath(waveAnalysis.developing.points, "#b59cff", .95, "~");
     const projection = waveAnalysis.projection;
     if (!projection) return;
+    if (projection.confirmedPoints.length) {
+      const fifth = waveAnalysis.patterns.at(-1)?.points[5];
+      if (fifth) drawPath([fifth, ...projection.confirmedPoints], "#8fd7ff", .9);
+    }
     const anchorX = chart.timeScale().timeToCoordinate(Math.floor(projection.anchorTime / 1_000) as UTCTimestamp);
     const anchorY = series.priceToCoordinate(projection.anchorPrice);
     if (anchorX === null || anchorY === null) return;
-    const plottedProjection: Array<{ point: typeof projection.points[number]; x: number; y: number }> = [];
+    const plottedProjection: Array<{ point: typeof projection.points[number]; x: number; y: number; yLow: number; yHigh: number }> = [];
     for (const point of projection.points) {
       const x = chart.timeScale().logicalToCoordinate(Math.max(0, candlesRef.current.length - 1 + point.barsAhead) as Logical);
       const y = series.priceToCoordinate(point.price);
-      if (x !== null && y !== null) plottedProjection.push({ point, x: Number(x), y: Number(y) });
+      const yLow = series.priceToCoordinate(point.priceLow);
+      const yHigh = series.priceToCoordinate(point.priceHigh);
+      if (x !== null && y !== null && yLow !== null && yHigh !== null) plottedProjection.push({ point, x: Number(x), y: Number(y), yLow: Number(yLow), yHigh: Number(yHigh) });
     }
     if (!plottedProjection.length) return;
     context.save();
@@ -373,6 +379,13 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     context.stroke();
     context.setLineDash([]);
     for (const item of plottedProjection) {
+      const zoneTop = Math.min(item.yLow, item.yHigh);
+      const zoneHeight = Math.max(4, Math.abs(item.yHigh - item.yLow));
+      context.fillStyle = "rgba(244,201,93,.13)";
+      context.fillRect(item.x - 8, zoneTop, 16, zoneHeight);
+      context.strokeStyle = "rgba(244,201,93,.65)";
+      context.strokeRect(item.x - 8, zoneTop, 16, zoneHeight);
+      context.fillStyle = "#f4c95d";
       context.beginPath();
       context.arc(item.x, item.y, 4, 0, Math.PI * 2);
       context.fill();
@@ -747,7 +760,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const latestElliottPattern = elliottAnalysis.patterns.at(-1) ?? null;
   const elliottDirection = elliottAnalysis.developing?.direction ?? latestElliottPattern?.direction ?? null;
   const elliottConfidence = elliottAnalysis.developing?.confidence ?? latestElliottPattern?.confidence ?? 0;
-  const projectionLabels = elliottAnalysis.projection?.points.map((point) => `${point.label} ${formatPrice(point.price)}`).join(" · ") ?? "проекция недоступна";
+  const projectionLabels = elliottAnalysis.projection?.points.map((point) => `${point.label} ${formatPrice(point.priceLow)}–${formatPrice(point.priceHigh)}`).join(" · ") ?? "проекция недоступна";
 
   return (
     <div className="pro-chart" ref={shellRef} tabIndex={0} onKeyDown={handleKeyboard}>
@@ -808,9 +821,9 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         {layers.heatmap ? <span className="heatmap-legend">LIVE L50 HEATMAP · {liquidityHeatmap.length}s · SESSION ONLY</span> : null}
         {layers.elliottWaves ? <div className={`elliott-wave-legend ${elliottDirection?.toLowerCase() ?? "neutral"}`} aria-live="polite">
           <div><b>ВОЛНЫ ЭЛЛИОТТА</b><span>{elliottAnalysis.status === "DEVELOPING" ? "формируется" : elliottAnalysis.status === "IMPULSE_COMPLETE" ? "импульс завершён" : elliottAnalysis.status === "CORRECTION_COMPLETE" ? "коррекция завершена" : "валидная структура не найдена"}</span></div>
-          {elliottDirection ? <strong>{elliottDirection === "BULLISH" ? "ВОСХОДЯЩИЙ СЧЁТ" : "НИСХОДЯЩИЙ СЧЁТ"} · {elliottConfidence}%</strong> : <strong>ОЖИДАНИЕ ПОДТВЕРЖДЁННЫХ ЭКСТРЕМУМОВ</strong>}
+          {elliottDirection ? <strong>{elliottDirection === "BULLISH" ? "ВОСХОДЯЩИЙ СЧЁТ" : "НИСХОДЯЩИЙ СЧЁТ"} · КАЧЕСТВО {elliottConfidence}%{latestElliottPattern?.variant === "TRUNCATED_FIFTH_CANDIDATE" ? " · УСЕЧЁННАЯ 5?" : ""}</strong> : <strong>ОЖИДАНИЕ ПОДТВЕРЖДЁННЫХ ЭКСТРЕМУМОВ</strong>}
           <small>{projectionLabels}</small>
-          {elliottAnalysis.projection ? <em>Отмена сценария: {formatPrice(elliottAnalysis.projection.invalidationPrice)} · пунктир = сценарий, не прогноз</em> : <em>Разметка строится только по подтверждённым закрытым свечам</em>}
+          {elliottAnalysis.projection ? <em>Зоны целей, не точные цены · отмена: {formatPrice(elliottAnalysis.projection.invalidationPrice)} · пунктир = сценарий</em> : <em>Разметка строится только по подтверждённым закрытым свечам</em>}
         </div> : null}
       </div>
       {layers.orderFlow && (
