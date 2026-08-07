@@ -48,12 +48,28 @@ export type ElliottProjection = {
   confidence: number;
 };
 
+export type ElliottScenarioState = "ACTIVE" | "TARGET_ZONE_REACHED" | "INVALIDATED" | "NO_SCENARIO";
+export type ElliottScenarioReason = "NO_VALID_STRUCTURE" | "NEXT_WAVE_TARGET_ACTIVE" | "NEXT_WAVE_TARGET_REACHED_AWAITING_PIVOT" | "PRICE_CROSSED_INVALIDATION";
+export type ElliottMarketStage =
+  | "AWAITING_VALID_COUNT"
+  | "WAVE_1_DEVELOPING"
+  | "WAVE_2_DEVELOPING"
+  | "WAVE_3_DEVELOPING"
+  | "WAVE_4_DEVELOPING"
+  | "WAVE_5_DEVELOPING"
+  | "CORRECTION_A_DEVELOPING"
+  | "CORRECTION_B_DEVELOPING"
+  | "CORRECTION_C_DEVELOPING";
+
 export type ElliottAnalysis = {
   pivots: ElliottPivot[];
   patterns: ElliottPattern[];
   developing: ElliottDevelopingWave | null;
   projection: ElliottProjection | null;
-  status: "INSUFFICIENT_DATA" | "NO_VALID_COUNT" | "DEVELOPING" | "IMPULSE_COMPLETE" | "CORRECTION_COMPLETE";
+  status: "INSUFFICIENT_DATA" | "NO_VALID_COUNT" | "DEVELOPING" | "IMPULSE_COMPLETE" | "CORRECTION_COMPLETE" | "SCENARIO_INVALIDATED";
+  marketStage: ElliottMarketStage;
+  scenarioState: ElliottScenarioState;
+  scenarioReason: ElliottScenarioReason;
 };
 
 export type ElliottOptions = { pivotRadius?: number; minimumAtrMove?: number; minimumPercentMove?: number; maximumPatterns?: number };
@@ -219,7 +235,7 @@ function developingImpulse(pivots: ElliottPivot[]): ElliottDevelopingWave | null
         direction,
         points: points.map((point, index) => ({ ...point, label: labels[index] })),
         confidence: Math.min(82, 48 + length * 7),
-        invalidationPrice: points[0].price,
+        invalidationPrice: length === 3 ? points[0].price : length === 4 ? points[1].price : points[4].price,
       };
       if (!best || candidate.points.at(-1)!.index > best.points.at(-1)!.index || (candidate.points.at(-1)!.index === best.points.at(-1)!.index && candidate.points.length > best.points.length)) best = candidate;
     }
@@ -253,13 +269,11 @@ function buildProjection(candles: Candle[], pattern: ElliottPattern | null, deve
     const projected: ElliottProjectionPoint[] = [];
     if (points.length === 3) {
       const wave3 = projectionPoint("3?", points[2].price + sign * wave1, points[2].price + sign * wave1 * 1.618, spacing);
-      const wave3Length = Math.abs(wave3.price - points[2].price);
-      const wave4 = projectionPoint("4?", wave3.price - sign * wave3Length * .5, wave3.price - sign * wave3Length * .236, spacing * 2);
-      projected.push(wave3, wave4, projectionPoint("5?", wave4.price + sign * wave1 * .618, wave4.price + sign * wave1, spacing * 3));
+      projected.push(wave3);
     } else if (points.length === 4) {
       const wave3Length = Math.abs(points[3].price - points[2].price);
       const wave4 = projectionPoint("4?", points[3].price - sign * wave3Length * .5, points[3].price - sign * wave3Length * .236, spacing);
-      projected.push(wave4, projectionPoint("5?", wave4.price + sign * wave1 * .618, wave4.price + sign * wave1, spacing * 2));
+      projected.push(wave4);
     } else {
       const truncatedBoundary = points[3].price - sign * wave1 * .25;
       const minimumAdvance = points[4].price + sign * wave1 * .2;
@@ -278,12 +292,11 @@ function buildProjection(candles: Candle[], pattern: ElliottPattern | null, deve
   if (pattern.status === "CORRECTION_COMPLETE") {
     const correction = pattern.points[8];
     const wave1 = projectionPoint("1?", correction.price + sign * range * .236, correction.price + sign * range * .5, spacing);
-    const wave2 = projectionPoint("2?", wave1.price - sign * range * .25, wave1.price - sign * range * .118, spacing * 2);
     return {
       source: "POST_CORRECTION_IMPULSE", direction: pattern.direction, anchorTime: lastCandle.t, anchorPrice: lastCandle.c,
-      points: [wave1, wave2, projectionPoint("3?", wave2.price + sign * range * .5, wave2.price + sign * range, spacing * 3)],
+      points: [wave1],
       confirmedPoints: [],
-      invalidationPrice: correction.price - sign * range * .1, confidence: Math.round(pattern.confidence * .62),
+      invalidationPrice: correction.price, confidence: Math.round(pattern.confidence * .62),
     };
   }
   const tail = pivots.filter((pivot) => pivot.index > fifth.index).slice(0, 2);
@@ -303,11 +316,10 @@ function buildProjection(candles: Candle[], pattern: ElliottPattern | null, deve
     points = [projectionPoint("C?", b.price - sign * aMove * 1.618, b.price - sign * aMove * .618, spacing)];
   } else if (validA) {
     const projectedB = projectionPoint("B?", a.price + sign * aMove * .382, a.price + sign * aMove * .786, spacing);
-    points = [projectedB, projectionPoint("C?", projectedB.price - sign * aMove * 1.618, projectedB.price - sign * aMove * .618, spacing * 2)];
+    points = [projectedB];
   } else {
     const projectedA = projectionPoint("A?", fifth.price - sign * range * .5, fifth.price - sign * range * .236, spacing);
-    const projectedB = projectionPoint("B?", projectedA.price + sign * Math.abs(fifth.price - projectedA.price) * .382, projectedA.price + sign * Math.abs(fifth.price - projectedA.price) * .786, spacing * 2);
-    points = [projectedA, projectedB, projectionPoint("C?", fifth.price - sign * range * .786, fifth.price - sign * range * .5, spacing * 3)];
+    points = [projectedA];
   }
   return {
     source: "POST_IMPULSE_CORRECTION", direction: pattern.direction, anchorTime: lastCandle.t, anchorPrice: lastCandle.c,
@@ -317,8 +329,61 @@ function buildProjection(candles: Candle[], pattern: ElliottPattern | null, deve
   };
 }
 
+function marketStageForProjection(projection: ElliottProjection | null): ElliottMarketStage {
+  const label = projection?.points[0]?.label;
+  if (label === "1?") return "WAVE_1_DEVELOPING";
+  if (label === "2?") return "WAVE_2_DEVELOPING";
+  if (label === "3?") return "WAVE_3_DEVELOPING";
+  if (label === "4?") return "WAVE_4_DEVELOPING";
+  if (label === "5?") return "WAVE_5_DEVELOPING";
+  if (label === "A?") return "CORRECTION_A_DEVELOPING";
+  if (label === "B?") return "CORRECTION_B_DEVELOPING";
+  if (label === "C?") return "CORRECTION_C_DEVELOPING";
+  return "AWAITING_VALID_COUNT";
+}
+
+function projectionInvalidated(projection: ElliottProjection, candle: Candle) {
+  const adverseExtreme = projection.direction === "BULLISH" ? candle.l : candle.h;
+  return directionSign(projection.direction) * (adverseExtreme - projection.invalidationPrice) <= 0;
+}
+
+function projectionTargetTouched(projection: ElliottProjection, candle: Candle) {
+  const target = projection.points[0];
+  return Boolean(target && candle.h >= target.priceLow && candle.l <= target.priceHigh);
+}
+
+function scenarioStateFromCandles(projection: ElliottProjection, candles: Candle[], fromIndex: number) {
+  let targetReached = false;
+  for (let index = Math.max(0, fromIndex + 1); index < candles.length; index += 1) {
+    const candle = candles[index];
+    if (projectionInvalidated(projection, candle)) return { state: "INVALIDATED" as const, reason: "PRICE_CROSSED_INVALIDATION" as const };
+    if (projectionTargetTouched(projection, candle)) targetReached = true;
+  }
+  return targetReached
+    ? { state: "TARGET_ZONE_REACHED" as const, reason: "NEXT_WAVE_TARGET_REACHED_AWAITING_PIVOT" as const }
+    : { state: "ACTIVE" as const, reason: "NEXT_WAVE_TARGET_ACTIVE" as const };
+}
+
+export function applyElliottLiveCandle(analysis: ElliottAnalysis, liveCandle: Candle | null): ElliottAnalysis {
+  const projection = analysis.projection;
+  if (!projection || !liveCandle) return analysis;
+  if (projectionInvalidated(projection, liveCandle)) {
+    return { ...analysis, status: "SCENARIO_INVALIDATED", scenarioState: "INVALIDATED", scenarioReason: "PRICE_CROSSED_INVALIDATION" };
+  }
+  const targetReached = projectionTargetTouched(projection, liveCandle);
+  return {
+    ...analysis,
+    projection: { ...projection, anchorTime: liveCandle.t, anchorPrice: liveCandle.c },
+    scenarioState: targetReached || analysis.scenarioState === "TARGET_ZONE_REACHED" ? "TARGET_ZONE_REACHED" : "ACTIVE",
+    scenarioReason: targetReached || analysis.scenarioState === "TARGET_ZONE_REACHED" ? "NEXT_WAVE_TARGET_REACHED_AWAITING_PIVOT" : "NEXT_WAVE_TARGET_ACTIVE",
+  };
+}
+
 export function analyzeElliottWaves(candles: Candle[], options: ElliottOptions = {}): ElliottAnalysis {
-  if (candles.length < 40) return { pivots: [], patterns: [], developing: null, projection: null, status: "INSUFFICIENT_DATA" };
+  if (candles.length < 40) return {
+    pivots: [], patterns: [], developing: null, projection: null, status: "INSUFFICIENT_DATA",
+    marketStage: "AWAITING_VALID_COUNT", scenarioState: "NO_SCENARIO", scenarioReason: "NO_VALID_STRUCTURE",
+  };
   const pivots = detectElliottPivots(candles, options);
   const candidates: ElliottPattern[] = [];
   for (let start = 0; start <= pivots.length - 6; start += 1) {
@@ -334,8 +399,19 @@ export function analyzeElliottWaves(candles: Candle[], options: ElliottOptions =
   const limitedPatterns = patterns.slice(-(options.maximumPatterns ?? 6));
   const latestPattern = limitedPatterns.at(-1) ?? null;
   const developing = developingImpulse(pivots);
-  const projection = buildProjection(candles, latestPattern, developing, pivots);
   const developingIsNewer = developing && developing.points.at(-1)!.index > (latestPattern?.points.at(-1)?.index ?? -1);
-  const status = developingIsNewer ? "DEVELOPING" : latestPattern?.status ?? (pivots.length >= 3 ? "NO_VALID_COUNT" : "INSUFFICIENT_DATA");
-  return { pivots, patterns: limitedPatterns, developing: developingIsNewer ? developing : null, projection, status };
+  const activeDeveloping = developingIsNewer ? developing : null;
+  const rawProjection = buildProjection(candles, latestPattern, activeDeveloping, pivots);
+  const projectionStartIndex = activeDeveloping?.points.at(-1)?.index
+    ?? rawProjection?.confirmedPoints.at(-1)?.index
+    ?? (latestPattern?.status === "CORRECTION_COMPLETE" ? latestPattern.points[8].index : latestPattern?.points[5]?.index)
+    ?? candles.length - 1;
+  const scenario = rawProjection ? scenarioStateFromCandles(rawProjection, candles, projectionStartIndex) : { state: "NO_SCENARIO" as const, reason: "NO_VALID_STRUCTURE" as const };
+  const projection = rawProjection;
+  const baseStatus = activeDeveloping ? "DEVELOPING" : latestPattern?.status ?? (pivots.length >= 3 ? "NO_VALID_COUNT" : "INSUFFICIENT_DATA");
+  const status = scenario.state === "INVALIDATED" ? "SCENARIO_INVALIDATED" : baseStatus;
+  return {
+    pivots, patterns: limitedPatterns, developing: activeDeveloping, projection, status,
+    marketStage: marketStageForProjection(rawProjection), scenarioState: scenario.state, scenarioReason: scenario.reason,
+  };
 }

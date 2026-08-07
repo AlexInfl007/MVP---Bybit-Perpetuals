@@ -34,7 +34,7 @@ import type { OrderFlowBar, OrderFlowMode } from "@/lib/order-flow-engine";
 import type { TrackedWhalePosition, WhaleTrackerSettings, WhaleTrackerSnapshot } from "@/lib/whale-tracker-engine";
 import { restoreChartLogicalRange } from "@/lib/chart-viewport";
 import { heatmapIntensity, type LiquidityHeatmapFrame } from "@/lib/liquidity-heatmap";
-import { analyzeElliottWaves, type ElliottAnalysis, type ElliottWavePoint } from "@/lib/elliott-wave";
+import { analyzeElliottWaves, applyElliottLiveCandle, type ElliottAnalysis, type ElliottWavePoint } from "@/lib/elliott-wave";
 
 type LayerKey = "signals" | "liquidity" | "heatmap" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker" | "elliottWaves";
 const layerLabels: Record<LayerKey, string> = {
@@ -71,6 +71,17 @@ const chartPresets: Record<"clean" | "flow" | "research", Record<LayerKey, boole
   research: { signals: true, liquidity: true, heatmap: true, swings: true, openInterest: true, volume: true, funding: true, structure: true, higherTimeframes: true, orderFlow: true, whaleTracker: true, elliottWaves: true },
 };
 const CHART_LAYER_STORAGE = "axiom-flow:chart-layers:v4";
+const elliottStageLabels: Record<ElliottAnalysis["marketStage"], string> = {
+  AWAITING_VALID_COUNT: "ожидание валидного счёта",
+  WAVE_1_DEVELOPING: "формируется возможная волна 1",
+  WAVE_2_DEVELOPING: "формируется возможная волна 2",
+  WAVE_3_DEVELOPING: "формируется волна 3",
+  WAVE_4_DEVELOPING: "формируется волна 4",
+  WAVE_5_DEVELOPING: "формируется волна 5",
+  CORRECTION_A_DEVELOPING: "формируется коррекция A",
+  CORRECTION_B_DEVELOPING: "формируется коррекция B",
+  CORRECTION_C_DEVELOPING: "формируется коррекция C",
+};
 
 type HistoryPayload = {
   candles: Candle[];
@@ -202,7 +213,8 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     return buildCandleDecisionSnapshot(candles, index, interval, market);
   }, [candles, inspectedTimestamp, interval, market]);
   const structureEvents = useMemo(() => detectMarketStructure(candles).slice(-18), [candles]);
-  const elliottAnalysis = useMemo(() => analyzeElliottWaves(candles), [candles]);
+  const historicalElliottAnalysis = useMemo(() => analyzeElliottWaves(candles), [candles]);
+  const elliottAnalysis = useMemo(() => applyElliottLiveCandle(historicalElliottAnalysis, liveCandle), [historicalElliottAnalysis, liveCandle]);
   const whalePosition = useMemo<TrackedWhalePosition | null>(() => {
     const positions = [whaleTracker?.long, whaleTracker?.short].filter((item): item is TrackedWhalePosition => Boolean(item));
     return positions.sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
@@ -351,7 +363,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     waveAnalysis.patterns.forEach((pattern, index) => drawPath(pattern.points, pattern.direction === "BULLISH" ? "#35d6a3" : "#ff7892", .48 + index / Math.max(1, waveAnalysis.patterns.length) * .42));
     if (waveAnalysis.developing) drawPath(waveAnalysis.developing.points, "#b59cff", .95, "~");
     const projection = waveAnalysis.projection;
-    if (!projection) return;
+    if (!projection || waveAnalysis.scenarioState === "INVALIDATED") return;
     if (projection.confirmedPoints.length) {
       const fifth = waveAnalysis.patterns.at(-1)?.points[5];
       if (fifth) drawPath([fifth, ...projection.confirmedPoints], "#8fd7ff", .9);
@@ -523,7 +535,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   useEffect(() => {
     elliottAnalysisRef.current = elliottAnalysis;
     elliottVisibleRef.current = layers.elliottWaves;
-    chartRef.current?.timeScale().applyOptions({ rightOffsetPixels: layers.elliottWaves && elliottAnalysis.projection ? 168 : 64 });
+    chartRef.current?.timeScale().applyOptions({ rightOffsetPixels: layers.elliottWaves && elliottAnalysis.projection && elliottAnalysis.scenarioState !== "INVALIDATED" ? 168 : 64 });
     const frame = window.requestAnimationFrame(drawElliott);
     return () => window.cancelAnimationFrame(frame);
   }, [drawElliott, elliottAnalysis, layers.elliottWaves]);
@@ -760,7 +772,9 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const latestElliottPattern = elliottAnalysis.patterns.at(-1) ?? null;
   const elliottDirection = elliottAnalysis.developing?.direction ?? latestElliottPattern?.direction ?? null;
   const elliottConfidence = elliottAnalysis.developing?.confidence ?? latestElliottPattern?.confidence ?? 0;
-  const projectionLabels = elliottAnalysis.projection?.points.map((point) => `${point.label} ${formatPrice(point.priceLow)}–${formatPrice(point.priceHigh)}`).join(" · ") ?? "проекция недоступна";
+  const projectionLabels = elliottAnalysis.scenarioState === "INVALIDATED"
+    ? "сценарий отменён текущей ценой — требуется новый подтверждённый счёт"
+    : elliottAnalysis.projection?.points.map((point) => `${point.label} ${formatPrice(point.priceLow)}–${formatPrice(point.priceHigh)}`).join(" · ") ?? "проекция недоступна";
 
   return (
     <div className="pro-chart" ref={shellRef} tabIndex={0} onKeyDown={handleKeyboard}>
@@ -820,10 +834,10 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         <canvas className="elliott-wave-canvas" ref={elliottCanvasRef} aria-hidden="true" />
         {layers.heatmap ? <span className="heatmap-legend">LIVE L50 HEATMAP · {liquidityHeatmap.length}s · SESSION ONLY</span> : null}
         {layers.elliottWaves ? <div className={`elliott-wave-legend ${elliottDirection?.toLowerCase() ?? "neutral"}`} aria-live="polite">
-          <div><b>ВОЛНЫ ЭЛЛИОТТА</b><span>{elliottAnalysis.status === "DEVELOPING" ? "формируется" : elliottAnalysis.status === "IMPULSE_COMPLETE" ? "импульс завершён" : elliottAnalysis.status === "CORRECTION_COMPLETE" ? "коррекция завершена" : "валидная структура не найдена"}</span></div>
+          <div><b>ВОЛНЫ ЭЛЛИОТТА</b><span>{elliottAnalysis.status === "SCENARIO_INVALIDATED" ? "сценарий отменён" : elliottStageLabels[elliottAnalysis.marketStage]}</span></div>
           {elliottDirection ? <strong>{elliottDirection === "BULLISH" ? "ВОСХОДЯЩИЙ СЧЁТ" : "НИСХОДЯЩИЙ СЧЁТ"} · КАЧЕСТВО {elliottConfidence}%{latestElliottPattern?.variant === "TRUNCATED_FIFTH_CANDIDATE" ? " · УСЕЧЁННАЯ 5?" : ""}</strong> : <strong>ОЖИДАНИЕ ПОДТВЕРЖДЁННЫХ ЭКСТРЕМУМОВ</strong>}
           <small>{projectionLabels}</small>
-          {elliottAnalysis.projection ? <em>Зоны целей, не точные цены · отмена: {formatPrice(elliottAnalysis.projection.invalidationPrice)} · пунктир = сценарий</em> : <em>Разметка строится только по подтверждённым закрытым свечам</em>}
+          {elliottAnalysis.projection ? <em>{elliottAnalysis.scenarioState === "TARGET_ZONE_REACHED" ? "Целевая зона достигнута · ожидается подтверждение экстремума" : elliottAnalysis.scenarioState === "INVALIDATED" ? "Цена пересекла уровень отмены · пунктир скрыт" : "Показывается только следующая волна"} · отмена: {formatPrice(elliottAnalysis.projection.invalidationPrice)}</em> : <em>Разметка строится только по подтверждённым закрытым свечам</em>}
         </div> : null}
       </div>
       {layers.orderFlow && (

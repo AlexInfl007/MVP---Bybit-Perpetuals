@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { analyzeElliottWaves, detectElliottPivots, evaluateElliottImpulse, type ElliottPivot } from "../src/lib/elliott-wave.ts";
+import { analyzeElliottWaves, applyElliottLiveCandle, detectElliottPivots, evaluateElliottImpulse, type ElliottPivot } from "../src/lib/elliott-wave.ts";
 import type { Candle } from "../src/lib/market.ts";
 
 const pivot = (index: number, price: number, type: "HIGH" | "LOW"): ElliottPivot => ({
@@ -70,7 +70,7 @@ function interpolate(anchors: number[], barsPerLeg: number) {
   return values;
 }
 
-test("confirmed pivots are causal and a completed historical impulse creates an uncertain ABC projection", () => {
+test("confirmed pivots are causal and a completed impulse projects only the next uncertain A wave", () => {
   const prices = interpolate([104, 100, 110, 104, 120, 113, 126, 122], 6);
   const candles = candlesFromPrices(prices);
   const pivots = detectElliottPivots(candles, { pivotRadius: 2, minimumAtrMove: .25 });
@@ -83,7 +83,8 @@ test("confirmed pivots are causal and a completed historical impulse creates an 
   assert.ok(analysis.patterns.length >= 1);
   assert.equal(analysis.patterns.at(-1)?.status, "IMPULSE_COMPLETE");
   assert.equal(analysis.projection?.source, "POST_IMPULSE_CORRECTION");
-  assert.deepEqual(analysis.projection?.points.map((point) => point.label), ["A?", "B?", "C?"]);
+  assert.deepEqual(analysis.projection?.points.map((point) => point.label), ["A?"]);
+  assert.equal(analysis.marketStage, "CORRECTION_A_DEVELOPING");
   assert.ok(analysis.projection?.points.every((point) => point.priceLow <= point.price && point.price <= point.priceHigh));
   assert.ok((analysis.projection?.confidence ?? 100) < analysis.patterns.at(-1)!.confidence);
 });
@@ -95,4 +96,52 @@ test("confirmed A and B pivots are preserved and only the remaining C target zon
   assert.deepEqual(analysis.projection?.confirmedPoints.map((point) => point.label), ["A", "B"]);
   assert.deepEqual(analysis.projection?.points.map((point) => point.label), ["C?"]);
   assert.ok(analysis.projection!.points[0].priceHigh > analysis.projection!.points[0].priceLow);
+});
+
+test("a historical Elliott count does not appear before its final pivot is causally confirmed", () => {
+  const candles = candlesFromPrices(interpolate([104, 100, 110, 104, 120, 113, 126, 122], 8));
+  const options = { pivotRadius: 2, minimumAtrMove: .25 };
+  const complete = analyzeElliottWaves(candles, options);
+  const pattern = complete.patterns.at(-1);
+  assert.ok(pattern);
+  const beforeConfirmation = analyzeElliottWaves(candles.filter((candle) => candle.t < pattern.confirmationTime), options);
+  assert.equal(beforeConfirmation.patterns.some((candidate) => candidate.id === pattern.id), false);
+});
+
+test("live price invalidates an impossible scenario and a reached target waits for pivot confirmation", () => {
+  const candles = candlesFromPrices(interpolate([104, 100, 110, 104, 120, 113, 126, 122], 6));
+  const analysis = analyzeElliottWaves(candles, { pivotRadius: 2, minimumAtrMove: .25 });
+  const projection = analysis.projection;
+  assert.ok(projection);
+  const lastTime = candles.at(-1)!.t;
+  const targetLive: Candle = {
+    t: lastTime + 60_000, o: 122, h: projection.points[0].priceHigh + .1,
+    l: projection.points[0].priceLow - .1, c: projection.points[0].price, v: 100, turnover: 12_000,
+  };
+  const reached = applyElliottLiveCandle(analysis, targetLive);
+  assert.equal(reached.scenarioState, "TARGET_ZONE_REACHED");
+  assert.equal(reached.projection?.anchorTime, targetLive.t);
+
+  const invalidLive: Candle = {
+    ...targetLive, l: projection.invalidationPrice - .1, c: projection.invalidationPrice - .05,
+  };
+  const invalidated = applyElliottLiveCandle(analysis, invalidLive);
+  assert.equal(invalidated.status, "SCENARIO_INVALIDATED");
+  assert.equal(invalidated.scenarioState, "INVALIDATED");
+  assert.equal(invalidated.patterns, analysis.patterns);
+});
+
+test("developing waves use stage-specific invalidation instead of one distant origin level", () => {
+  const options = { pivotRadius: 2, minimumAtrMove: .25 };
+  const wave3 = analyzeElliottWaves(candlesFromPrices(interpolate([104, 100, 110, 104, 107], 10)), options);
+  assert.equal(wave3.projection?.points[0].label, "3?");
+  assert.equal(wave3.projection?.invalidationPrice, wave3.developing?.points[0].price);
+
+  const wave4 = analyzeElliottWaves(candlesFromPrices(interpolate([104, 100, 110, 104, 120, 117], 10)), options);
+  assert.equal(wave4.projection?.points[0].label, "4?");
+  assert.equal(wave4.projection?.invalidationPrice, wave4.developing?.points[1].price);
+
+  const wave5 = analyzeElliottWaves(candlesFromPrices(interpolate([104, 100, 110, 104, 120, 113, 116], 8)), options);
+  assert.equal(wave5.projection?.points[0].label, "5?");
+  assert.equal(wave5.projection?.invalidationPrice, wave5.developing?.points[4].price);
 });
