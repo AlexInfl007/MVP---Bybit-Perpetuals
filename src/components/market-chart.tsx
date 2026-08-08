@@ -32,10 +32,10 @@ import { DATA_WINDOWS, INTERVAL_MS, type SupportedInterval } from "@/lib/strateg
 import type { HistoricalSignalOpportunity } from "@/lib/historical-signals";
 import type { OrderFlowBar, OrderFlowMode } from "@/lib/order-flow-engine";
 import type { TrackedWhalePosition, WhaleTrackerSettings, WhaleTrackerSnapshot } from "@/lib/whale-tracker-engine";
-import { restoreChartLogicalRange } from "@/lib/chart-viewport";
+import { panChartLogicalRange, restoreChartLogicalRange, zoomChartLogicalRange } from "@/lib/chart-viewport";
 import { heatmapIntensity, type LiquidityHeatmapFrame } from "@/lib/liquidity-heatmap";
 import { analyzeElliottWaves, applyElliottLiveCandle, type ElliottAnalysis, type ElliottWavePoint } from "@/lib/elliott-wave";
-import { analyzeClosedDailyCandles, applyDailyLivePrice, type DailyEntryStatus } from "@/lib/daily-candle-analysis";
+import { DAILY_INTERVAL_MS, analyzeClosedDailyCandles, applyDailyLivePrice, type DailyCandleAnalysis, type DailyEntryStatus } from "@/lib/daily-candle-analysis";
 
 type LayerKey = "signals" | "liquidity" | "heatmap" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker" | "elliottWaves" | "dailyCandle";
 const layerLabels: Record<LayerKey, string> = {
@@ -140,10 +140,13 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const orderFlowSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const heatmapCanvasRef = useRef<HTMLCanvasElement>(null);
   const elliottCanvasRef = useRef<HTMLCanvasElement>(null);
+  const dailyCandleCanvasRef = useRef<HTMLCanvasElement>(null);
   const heatmapFramesRef = useRef<LiquidityHeatmapFrame[]>([]);
   const heatmapVisibleRef = useRef(true);
   const elliottAnalysisRef = useRef<ElliottAnalysis | null>(null);
   const elliottVisibleRef = useRef(true);
+  const dailyAnalysisRef = useRef<DailyCandleAnalysis | null>(null);
+  const dailyVisibleRef = useRef(true);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const liveLineRef = useRef<IPriceLine | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
@@ -157,6 +160,8 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const restoredViewportRef = useRef("");
   const [candles, setCandles] = useState<Candle[]>([]);
   const [dailyCandles, setDailyCandles] = useState<Candle[]>([]);
+  const [dailyBenchmarks, setDailyBenchmarks] = useState<Record<string, Candle[]>>({});
+  const [dailyAnalysisNow, setDailyAnalysisNow] = useState<number>(0);
   const [dailyHistoryError, setDailyHistoryError] = useState("");
   const [historyKey, setHistoryKey] = useState("");
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -202,16 +207,32 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   useEffect(() => { chartKeyRef.current = `${symbol}:${interval}`; }, [interval, symbol]);
   useEffect(() => { orderFlowBarsRef.current = orderFlowBars; }, [orderFlowBars]);
   useEffect(() => {
+    const update = () => setDailyAnalysisNow(Date.now());
+    update();
+    const timer = window.setInterval(update, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  useEffect(() => {
     const controller = new AbortController();
-    const query = new URLSearchParams({ symbol, interval: "D", purpose: "visible", count: "180" });
-    fetch(`/api/history?${query}`, { signal: controller.signal }).then(async (response) => {
+    const symbols = [...new Set([symbol, "BTCUSDT", "ETHUSDT"])];
+    Promise.allSettled(symbols.map(async (dailySymbol) => {
+      const query = new URLSearchParams({ symbol: dailySymbol, interval: "D", purpose: "visible", count: "180" });
+      const response = await fetch(`/api/history?${query}`, { signal: controller.signal });
       const payload = await response.json() as HistoryPayload & { error?: string };
-      if (!response.ok) throw new Error(payload.error || "Дневная история недоступна");
-      setDailyCandles(payload.candles);
+      if (!response.ok) throw new Error(`${dailySymbol}: ${payload.error || "дневная история недоступна"}`);
+      return [dailySymbol, payload.candles] as const;
+    })).then((results) => {
+      const entries = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+      const histories = Object.fromEntries(entries) as Record<string, Candle[]>;
+      const selected = histories[symbol];
+      if (!selected) throw new Error("Дневная история выбранной монеты недоступна");
+      setDailyCandles(selected);
+      setDailyBenchmarks(histories);
       setDailyHistoryError("");
     }).catch((error) => {
       if (!controller.signal.aborted) {
         setDailyCandles([]);
+        setDailyBenchmarks({});
         setDailyHistoryError(error instanceof Error ? error.message : "Дневная история недоступна");
       }
     });
@@ -244,9 +265,18 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const structureEvents = useMemo(() => detectMarketStructure(candles).slice(-18), [candles]);
   const historicalElliottAnalysis = useMemo(() => analyzeElliottWaves(candles), [candles]);
   const elliottAnalysis = useMemo(() => applyElliottLiveCandle(historicalElliottAnalysis, liveCandle), [historicalElliottAnalysis, liveCandle]);
+  const hasActiveElliottProjection = Boolean(layers.elliottWaves && elliottAnalysis.projection && elliottAnalysis.scenarioState !== "INVALIDATED");
   const historicalDailyAnalysis = useMemo(
-    () => analyzeClosedDailyCandles(interval === "D" ? candles : dailyCandles, Number.NaN),
-    [candles, dailyCandles, interval],
+    () => analyzeClosedDailyCandles(
+      interval === "D" ? candles : dailyCandles,
+      Number.NaN,
+      dailyAnalysisNow,
+      ["BTCUSDT", "ETHUSDT"].flatMap((benchmarkSymbol) => {
+        const benchmarkCandles = dailyBenchmarks[benchmarkSymbol];
+        return benchmarkSymbol !== symbol && benchmarkCandles?.length ? [{ symbol: benchmarkSymbol, candles: benchmarkCandles }] : [];
+      }),
+    ),
+    [candles, dailyAnalysisNow, dailyBenchmarks, dailyCandles, interval, symbol],
   );
   const dailyAnalysis = useMemo(() => applyDailyLivePrice(historicalDailyAnalysis, livePrice), [historicalDailyAnalysis, livePrice]);
   const dailyEntry = dailyAnalysis.plan?.entry ?? null;
@@ -335,6 +365,82 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         context.fillRect(x, y - 2, cellWidth, 4);
       }
     }
+  }, []);
+
+  const drawDailyCandle = useCallback(() => {
+    const canvas = dailyCandleCanvasRef.current;
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const daily = dailyAnalysisRef.current;
+    if (!canvas || !chart || !series) return;
+    const bounds = canvas.getBoundingClientRect();
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const width = Math.max(1, Math.floor(bounds.width));
+    const height = Math.max(1, Math.floor(bounds.height));
+    if (canvas.width !== Math.floor(width * ratio) || canvas.height !== Math.floor(height * ratio)) {
+      canvas.width = Math.floor(width * ratio);
+      canvas.height = Math.floor(height * ratio);
+    }
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+    const candle = daily?.closedCandle;
+    if (!dailyVisibleRef.current || !candle) return;
+
+    const dayEnd = candle.t + DAILY_INTERVAL_MS;
+    const firstIndex = candlesRef.current.findIndex((item) => item.t >= candle.t && item.t < dayEnd);
+    let lastIndex = -1;
+    for (let index = candlesRef.current.length - 1; index >= 0; index -= 1) {
+      const item = candlesRef.current[index];
+      if (item.t >= candle.t && item.t < dayEnd) { lastIndex = index; break; }
+    }
+    if (firstIndex < 0 || lastIndex < 0) return;
+    const firstX = chart.timeScale().logicalToCoordinate(firstIndex as Logical);
+    const lastX = chart.timeScale().logicalToCoordinate(lastIndex as Logical);
+    const highY = series.priceToCoordinate(candle.h);
+    const lowY = series.priceToCoordinate(candle.l);
+    const openY = series.priceToCoordinate(candle.o);
+    const closeY = series.priceToCoordinate(candle.c);
+    if (firstX === null || lastX === null || highY === null || lowY === null || openY === null || closeY === null) return;
+
+    const bullish = candle.c >= candle.o;
+    const barWidth = Math.max(7, chart.timeScale().options().barSpacing);
+    const left = Number(firstX) - barWidth * .48;
+    const right = Number(lastX) + barWidth * .48;
+    const rangeTop = Math.min(Number(highY), Number(lowY));
+    const rangeHeight = Math.max(2, Math.abs(Number(lowY) - Number(highY)));
+    const color = bullish ? "53,214,163" : "255,120,146";
+    context.save();
+    context.fillStyle = `rgba(${color},.055)`;
+    context.strokeStyle = `rgba(${color},.42)`;
+    context.setLineDash([4, 4]);
+    context.fillRect(left, rangeTop, Math.max(12, right - left), rangeHeight);
+    context.strokeRect(left, rangeTop, Math.max(12, right - left), rangeHeight);
+    context.setLineDash([]);
+    const center = (left + right) / 2;
+    context.lineWidth = 2;
+    context.strokeStyle = `rgba(${color},.82)`;
+    context.beginPath();
+    context.moveTo(center, Number(highY));
+    context.lineTo(center, Number(lowY));
+    context.stroke();
+    const bodyTop = Math.min(Number(openY), Number(closeY));
+    const bodyHeight = Math.max(3, Math.abs(Number(closeY) - Number(openY)));
+    context.fillStyle = `rgba(${color},.72)`;
+    context.fillRect(center - Math.min(14, Math.max(5, (right - left) * .08)), bodyTop, Math.min(28, Math.max(10, (right - left) * .16)), bodyHeight);
+    if (right >= 0 && left <= width) {
+      const label = `1D CLOSED · ${daily.pattern.replaceAll("_", " ")}`;
+      context.font = "bold 9px Consolas, monospace";
+      const labelWidth = context.measureText(label).width;
+      const labelX = Math.max(4, Math.min(width - labelWidth - 10, left + 5));
+      const labelY = Math.max(15, Math.min(height - 5, rangeTop + 14));
+      context.fillStyle = "rgba(8,10,16,.88)";
+      context.fillRect(labelX - 4, labelY - 11, labelWidth + 8, 15);
+      context.fillStyle = bullish ? "#62e4ba" : "#ff91a7";
+      context.fillText(label, labelX, labelY);
+    }
+    context.restore();
   }, []);
 
   const drawElliott = useCallback(() => {
@@ -512,6 +618,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     const visibleHandler = (range: { from: number; to: number } | null) => {
       window.requestAnimationFrame(drawElliott);
       window.requestAnimationFrame(drawHeatmap);
+      window.requestAnimationFrame(drawDailyCandle);
       if (range && range.from < 60) loadOlderEvent();
       if (range && viewportSaveTimerRef.current === null) viewportSaveTimerRef.current = window.setTimeout(() => {
         viewportSaveTimerRef.current = null;
@@ -546,7 +653,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       markersRef.current = null;
       liveLineRef.current = null;
     };
-  }, [drawElliott, drawHeatmap]);
+  }, [drawDailyCandle, drawElliott, drawHeatmap]);
 
   useEffect(() => {
     const canvas = heatmapCanvasRef.current;
@@ -565,6 +672,14 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   }, [drawElliott]);
 
   useEffect(() => {
+    const canvas = dailyCandleCanvasRef.current;
+    if (!canvas) return;
+    const observer = new ResizeObserver(drawDailyCandle);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [drawDailyCandle]);
+
+  useEffect(() => {
     heatmapFramesRef.current = liquidityHeatmap;
     heatmapVisibleRef.current = layers.heatmap;
     const frame = window.requestAnimationFrame(drawHeatmap);
@@ -574,10 +689,20 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   useEffect(() => {
     elliottAnalysisRef.current = elliottAnalysis;
     elliottVisibleRef.current = layers.elliottWaves;
-    chartRef.current?.timeScale().applyOptions({ rightOffsetPixels: layers.elliottWaves && elliottAnalysis.projection && elliottAnalysis.scenarioState !== "INVALIDATED" ? 168 : 64 });
     const frame = window.requestAnimationFrame(drawElliott);
     return () => window.cancelAnimationFrame(frame);
   }, [drawElliott, elliottAnalysis, layers.elliottWaves]);
+
+  useEffect(() => {
+    chartRef.current?.timeScale().applyOptions({ rightOffsetPixels: hasActiveElliottProjection ? 168 : 64 });
+  }, [hasActiveElliottProjection]);
+
+  useEffect(() => {
+    dailyAnalysisRef.current = dailyAnalysis;
+    dailyVisibleRef.current = layers.dailyCandle;
+    const frame = window.requestAnimationFrame(drawDailyCandle);
+    return () => window.cancelAnimationFrame(frame);
+  }, [dailyAnalysis, drawDailyCandle, layers.dailyCandle]);
 
   useEffect(() => {
     chartRef.current?.applyOptions({ crosshair: { mode: magnetCrosshair ? CrosshairMode.Magnet : CrosshairMode.Normal } });
@@ -601,6 +726,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     if (!series || !volume || !candles.length) return;
     series.setData(candles.map(chartCandle));
     volume.setData(candles.map(volumeBar));
+    window.requestAnimationFrame(drawDailyCandle);
     const key = `${symbol}:${interval}`;
     if (restoredViewportRef.current !== key) {
       restoredViewportRef.current = key;
@@ -608,7 +734,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       try { saved = JSON.parse(window.localStorage.getItem(`axiom-flow:chart-viewport:${key}`) || "null") as { from?: number; to?: number } | null; } catch { saved = null; }
       chartRef.current?.timeScale().setVisibleLogicalRange(restoreChartLogicalRange(saved, candles.length));
     }
-  }, [candles, interval, symbol]);
+  }, [candles, drawDailyCandle, interval, symbol]);
 
   useEffect(() => {
     volumeSeriesRef.current?.applyOptions({ visible: layers.volume });
@@ -709,7 +835,8 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     if (!liveCandle || !candleSeriesRef.current || !volumeSeriesRef.current) return;
     candleSeriesRef.current.update(chartCandle(liveCandle));
     volumeSeriesRef.current.update(volumeBar(liveCandle));
-  }, [liveCandle]);
+    window.requestAnimationFrame(drawDailyCandle);
+  }, [drawDailyCandle, liveCandle]);
 
   useEffect(() => {
     const series = candleSeriesRef.current;
@@ -782,8 +909,14 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const zoom = (factor: number) => {
     const scale = chartRef.current?.timeScale();
     if (!scale) return;
-    const current = scale.options().barSpacing;
-    scale.applyOptions({ barSpacing: Math.max(2, Math.min(60, current * factor)) });
+    const range = scale.getVisibleLogicalRange();
+    if (range) scale.setVisibleLogicalRange(zoomChartLogicalRange(range, factor));
+  };
+
+  const pan = (direction: -1 | 1) => {
+    const scale = chartRef.current?.timeScale();
+    const range = scale?.getVisibleLogicalRange();
+    if (scale && range) scale.setVisibleLogicalRange(panChartLogicalRange(range, direction));
   };
 
   const resetChart = () => {
@@ -808,6 +941,8 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     const key = event.key.toLowerCase();
     if (key === "+" || key === "=") zoom(1.25);
     else if (key === "-") zoom(.8);
+    else if (key === "arrowleft") pan(-1);
+    else if (key === "arrowright") pan(1);
     else if (key === "0") resetChart();
     else if (key === "end") chartRef.current?.timeScale().scrollToRealTime();
     else if (key === "l") toggleLogScale();
@@ -826,8 +961,11 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
     : elliottAnalysis.projection?.points.map((point) => `${point.label} ${formatPrice(point.priceLow)}–${formatPrice(point.priceHigh)}`).join(" · ") ?? "проекция недоступна";
   const dailyPlanLabel = dailyAnalysis.plan
     ? `Вход ${formatPrice(dailyAnalysis.plan.entry)} · стоп ${formatPrice(dailyAnalysis.plan.stop)} · цель ${formatPrice(dailyAnalysis.plan.target)}`
-    : dailyAnalysis.warnings[0] ?? "Условная точка входа не сформирована";
+    : dailyAnalysis.warnings.at(-1) ?? "Условная точка входа не сформирована";
   const dailyStateLabel = dailyAnalysis.plan ? dailyEntryLabels[dailyAnalysis.plan.status] : dailyAnalysis.status === "READY" ? "ожидание направленного подтверждения" : "нет достаточных дневных данных";
+  const dailyMarketLabel = dailyAnalysis.marketContext.benchmarks.length
+    ? `${dailyAnalysis.marketContext.alignment === "ALIGNED" ? "рынок подтверждает" : dailyAnalysis.marketContext.alignment === "CONFLICTING" ? "конфликт с рынком" : "рынок смешанный"} · ${dailyAnalysis.marketContext.benchmarks.map((item) => `${item.symbol.replace("USDT", "")} ${item.returnPercent >= 0 ? "+" : ""}${item.returnPercent.toFixed(2)}%`).join(" · ")}${dailyAnalysis.marketContext.relativeStrengthPercent === null ? "" : ` · RS к BTC ${dailyAnalysis.marketContext.relativeStrengthPercent >= 0 ? "+" : ""}${dailyAnalysis.marketContext.relativeStrengthPercent.toFixed(2)}%`}`
+    : "контекст BTC/ETH недоступен";
 
   return (
     <div className="pro-chart" ref={shellRef} tabIndex={0} onKeyDown={handleKeyboard}>
@@ -836,8 +974,10 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
           {[100, 250, 500, 1000].map((count) => <button key={count} onClick={() => showBars(count)}>{count}</button>)}
         </div>
         <div className="chart-nav-buttons" aria-label="Chart navigation">
+          <button onClick={() => pan(-1)} title="Scroll left (←)" aria-label="Scroll left">←</button>
           <button onClick={() => zoom(1.25)} title="Zoom in (+)" aria-label="Zoom in">＋</button>
           <button onClick={() => zoom(.8)} title="Zoom out (-)" aria-label="Zoom out">−</button>
+          <button onClick={() => pan(1)} title="Scroll right (→)" aria-label="Scroll right">→</button>
           <button onClick={resetChart} title="Fit all data (0)">Fit</button>
         </div>
         <button onClick={() => chartRef.current?.timeScale().scrollToRealTime()} className="go-live" title="Go to current price (End)">Live</button>
@@ -884,12 +1024,14 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       <div className="chart-canvas-wrap">
         <div className="chart-canvas" ref={containerRef} aria-label={`${symbol} ${interval} minute interactive candlestick chart`} />
         <canvas className="liquidity-heatmap-canvas" ref={heatmapCanvasRef} aria-hidden="true" />
+        <canvas className="daily-candle-canvas" ref={dailyCandleCanvasRef} aria-hidden="true" />
         <canvas className="elliott-wave-canvas" ref={elliottCanvasRef} aria-hidden="true" />
         {layers.heatmap ? <span className="heatmap-legend">LIVE L50 HEATMAP · {liquidityHeatmap.length}s · SESSION ONLY</span> : null}
         {layers.dailyCandle ? <div className={`daily-candle-legend ${dailyAnalysis.bias.toLowerCase()}`} aria-live="polite">
           <div><b>ЗАКРЫТАЯ СВЕЧА 1D</b><span>{dailyAnalysis.closedAt ? new Date(dailyAnalysis.closedAt).toLocaleDateString("ru-RU") : dailyHistoryError || "загрузка"}</span></div>
           <strong>{dailyAnalysis.bias === "BULLISH" ? "ВОСХОДЯЩИЙ КОНТЕКСТ" : dailyAnalysis.bias === "BEARISH" ? "НИСХОДЯЩИЙ КОНТЕКСТ" : "НЕЙТРАЛЬНО / ОЖИДАНИЕ"} · КАЧЕСТВО {dailyAnalysis.quality}%</strong>
           <small>{dailyAnalysis.pattern.replaceAll("_", " ")} · {dailyAnalysis.regime}</small>
+          <small>{dailyMarketLabel}</small>
           <em>{dailyPlanLabel}</em>
           <i>{dailyStateLabel} · требуется младшее подтверждение · модель ещё не валидирована исторически</i>
         </div> : null}
@@ -948,7 +1090,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       {historyError && <div className="chart-error">{historyError}</div>}
       <div className="chart-status">
         <span>{candles.length.toLocaleString()} candles in client buffer · max {DATA_WINDOWS.visibleClientMax.toLocaleString()}</span>
-        <span>Wheel/pinch zoom · drag axes · hotkeys + − 0 End L M F S</span>
+        <span>Wheel/pinch zoom · drag/←→ scroll · hotkeys + − 0 End L M F S</span>
         <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Charts by TradingView</a>
       </div>
     </div>

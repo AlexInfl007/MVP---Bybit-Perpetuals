@@ -6,6 +6,27 @@ export const DAILY_INTERVAL_MS = 86_400_000;
 export type DailyBias = "BULLISH" | "BEARISH" | "NEUTRAL";
 export type DailyPattern = "BULLISH_BREAKOUT" | "BEARISH_BREAKDOWN" | "BULLISH_REJECTION" | "BEARISH_REJECTION" | "TREND_CONTINUATION" | "INDECISION";
 export type DailyEntryStatus = "WAITING_TRIGGER" | "WAITING_RETEST" | "IN_ENTRY_ZONE" | "TRIGGERED_AWAIT_CONFIRMATION" | "MISSED_WAIT_REASSESS" | "INVALIDATED";
+export type DailyMarketAlignment = "UNAVAILABLE" | "ALIGNED" | "MIXED" | "CONFLICTING";
+
+export type DailyBenchmarkInput = {
+  symbol: string;
+  candles: Candle[];
+};
+
+export type DailyBenchmarkSnapshot = {
+  symbol: string;
+  bias: DailyBias;
+  quality: number;
+  returnPercent: number;
+  closedAt: number | null;
+};
+
+export type DailyMarketContext = {
+  alignment: DailyMarketAlignment;
+  scoreAdjustment: number;
+  relativeStrengthPercent: number | null;
+  benchmarks: DailyBenchmarkSnapshot[];
+};
 
 export type DailyTradePlan = {
   direction: "LONG" | "SHORT";
@@ -32,6 +53,7 @@ export type DailyCandleAnalysis = {
   plan: DailyTradePlan | null;
   evidence: string[];
   warnings: string[];
+  marketContext: DailyMarketContext;
 };
 
 const clamp = (value: number, minimum: number, maximum: number) => Math.max(minimum, Math.min(maximum, value));
@@ -40,6 +62,58 @@ function unavailable(status: DailyCandleAnalysis["status"], warning: string): Da
   return {
     status, closedCandle: null, closedAt: null, bias: "NEUTRAL", pattern: "INDECISION", regime: "UNCERTAIN",
     quality: 0, atr: 0, volumeRatio: 0, forecast: "BALANCED_WAIT", plan: null, evidence: [], warnings: [warning],
+    marketContext: { alignment: "UNAVAILABLE", scoreAdjustment: 0, relativeStrengthPercent: null, benchmarks: [] },
+  };
+}
+
+function addMarketContext(
+  analysis: DailyCandleAnalysis,
+  benchmarkInputs: DailyBenchmarkInput[],
+  now: number,
+): DailyCandleAnalysis {
+  if (analysis.status !== "READY" || !analysis.closedCandle || !benchmarkInputs.length) return analysis;
+  const benchmarks = benchmarkInputs.map(({ symbol, candles }) => {
+    const benchmark = analyzeClosedDailyCandles(candles, Number.NaN, now);
+    const candle = benchmark.closedCandle;
+    return {
+      symbol,
+      bias: benchmark.bias,
+      quality: benchmark.quality,
+      returnPercent: candle && candle.o > 0 ? (candle.c / candle.o - 1) * 100 : 0,
+      closedAt: benchmark.closedAt,
+    } satisfies DailyBenchmarkSnapshot;
+  }).filter((benchmark) => benchmark.closedAt === analysis.closedAt);
+  if (!benchmarks.length) return analysis;
+
+  const weightedDirection = benchmarks.reduce((sum, benchmark) => {
+    const weight = benchmark.symbol.toUpperCase() === "BTCUSDT" ? 2 : 1;
+    const direction = benchmark.bias === "BULLISH" ? 1 : benchmark.bias === "BEARISH" ? -1 : 0;
+    return sum + direction * weight * Math.max(.45, benchmark.quality / 100);
+  }, 0);
+  const marketBias: DailyBias = weightedDirection >= .75 ? "BULLISH" : weightedDirection <= -.75 ? "BEARISH" : "NEUTRAL";
+  const alignment: DailyMarketAlignment = analysis.bias === "NEUTRAL" || marketBias === "NEUTRAL"
+    ? "MIXED"
+    : analysis.bias === marketBias ? "ALIGNED" : "CONFLICTING";
+  const btc = benchmarks.find((benchmark) => benchmark.symbol.toUpperCase() === "BTCUSDT");
+  const subjectReturn = (analysis.closedCandle.c / Math.max(analysis.closedCandle.o, Number.EPSILON) - 1) * 100;
+  const relativeStrengthPercent = btc ? subjectReturn - btc.returnPercent : null;
+  const independentStrength = relativeStrengthPercent !== null && (analysis.bias === "BULLISH" ? relativeStrengthPercent >= 1.5 : analysis.bias === "BEARISH" ? relativeStrengthPercent <= -1.5 : false);
+  const scoreAdjustment = alignment === "ALIGNED" ? 6 : alignment === "CONFLICTING" ? independentStrength ? -6 : -14 : 0;
+  const quality = Math.round(clamp(analysis.quality + scoreAdjustment, 0, 95));
+  const benchmarkEvidence = benchmarks.map((benchmark) => `${benchmark.symbol}: ${benchmark.bias}, день ${benchmark.returnPercent >= 0 ? "+" : ""}${benchmark.returnPercent.toFixed(2)}%, качество ${benchmark.quality}%`);
+  const warnings = [...analysis.warnings];
+  if (alignment === "CONFLICTING") warnings.push(independentStrength
+    ? "Направление расходится с ведущими монетами, но относительная сила частично подтверждает самостоятельное движение"
+    : "Направление расходится с BTC/ETH — дневной вход скрыт до дополнительного подтверждения");
+  const plan = quality >= 65 && (alignment !== "CONFLICTING" || independentStrength) ? analysis.plan : null;
+
+  return {
+    ...analysis,
+    quality,
+    plan,
+    evidence: [...analysis.evidence, ...benchmarkEvidence],
+    warnings,
+    marketContext: { alignment, scoreAdjustment, relativeStrengthPercent, benchmarks },
   };
 }
 
@@ -74,7 +148,7 @@ export function applyDailyLivePrice(analysis: DailyCandleAnalysis, livePrice: nu
   return status === analysis.plan.status ? analysis : { ...analysis, plan: { ...analysis.plan, status } };
 }
 
-export function analyzeClosedDailyCandles(candles: Candle[], livePrice: number, now = Date.now()): DailyCandleAnalysis {
+export function analyzeClosedDailyCandles(candles: Candle[], livePrice: number, now = Date.now(), benchmarks: DailyBenchmarkInput[] = []): DailyCandleAnalysis {
   const closed = candles
     .filter((candle) => candle.t + DAILY_INTERVAL_MS <= now)
     .sort((a, b) => a.t - b.t);
@@ -163,9 +237,10 @@ export function analyzeClosedDailyCandles(candles: Candle[], livePrice: number, 
     } else warnings.push("Дневной стоп превышает допустимые 5% — точка входа скрыта");
   } else warnings.push("Качество или направленность недостаточны — точка входа не формируется");
 
-  return {
+  return addMarketContext({
     status: "READY", closedCandle: last, closedAt, bias, pattern, regime, quality, atr: currentAtr, volumeRatio,
     forecast: bias === "BULLISH" ? "UPSIDE_CONTINUATION" : bias === "BEARISH" ? "DOWNSIDE_CONTINUATION" : "BALANCED_WAIT",
     plan, evidence, warnings,
-  };
+    marketContext: { alignment: "UNAVAILABLE", scoreAdjustment: 0, relativeStrengthPercent: null, benchmarks: [] },
+  }, benchmarks, now);
 }

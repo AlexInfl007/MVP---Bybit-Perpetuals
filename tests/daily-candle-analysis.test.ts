@@ -75,3 +75,50 @@ test("an indecisive daily candle produces no trade entry", () => {
   assert.equal(analysis.forecast, "BALANCED_WAIT");
   assert.equal(analysis.plan, null);
 });
+
+test("BTC and ETH alignment strengthens the daily context", () => {
+  const candles = trend("up");
+  const now = candles.length * DAILY_INTERVAL_MS + DAILY_INTERVAL_MS / 2;
+  const standalone = analyzeClosedDailyCandles(candles, Number.NaN, now);
+  const aligned = analyzeClosedDailyCandles(candles, Number.NaN, now, [
+    { symbol: "BTCUSDT", candles: trend("up") },
+    { symbol: "ETHUSDT", candles: trend("up") },
+  ]);
+  assert.equal(aligned.marketContext.alignment, "ALIGNED");
+  assert.ok(aligned.quality >= standalone.quality);
+  assert.deepEqual(aligned.marketContext.benchmarks.map((item) => item.symbol), ["BTCUSDT", "ETHUSDT"]);
+});
+
+test("a conflict with leading coins suppresses an unconfirmed daily entry", () => {
+  const candles = trend("up");
+  const now = candles.length * DAILY_INTERVAL_MS + DAILY_INTERVAL_MS / 2;
+  const conflicting = analyzeClosedDailyCandles(candles, Number.NaN, now, [
+    { symbol: "BTCUSDT", candles: trend("down") },
+    { symbol: "ETHUSDT", candles: trend("down") },
+  ]);
+  assert.equal(conflicting.marketContext.alignment, "CONFLICTING");
+  assert.ok(conflicting.marketContext.scoreAdjustment < 0);
+  assert.equal(conflicting.plan, null);
+  assert.ok(conflicting.warnings.some((warning) => warning.includes("BTC/ETH")));
+});
+
+test("an unfinished benchmark candle never changes the market context", () => {
+  const candles = trend("up");
+  const btc = trend("up");
+  const openDaily: Candle = {
+    t: btc.length * DAILY_INTERVAL_MS, o: 180, h: 181, l: 80, c: 85, v: 10_000, turnover: 1_000_000,
+  };
+  const now = openDaily.t + DAILY_INTERVAL_MS / 2;
+  const baseline = analyzeClosedDailyCandles(candles, Number.NaN, now, [{ symbol: "BTCUSDT", candles: btc }]);
+  const withOpen = analyzeClosedDailyCandles(candles, Number.NaN, now, [{ symbol: "BTCUSDT", candles: [...btc, openDaily] }]);
+  assert.deepEqual(withOpen.marketContext, baseline.marketContext);
+});
+
+test("market context rejects a benchmark whose last closed UTC day does not match", () => {
+  const candles = trend("up");
+  const staleBtc = trend("down", 79);
+  const now = candles.length * DAILY_INTERVAL_MS + DAILY_INTERVAL_MS / 2;
+  const analysis = analyzeClosedDailyCandles(candles, Number.NaN, now, [{ symbol: "BTCUSDT", candles: staleBtc }]);
+  assert.equal(analysis.marketContext.alignment, "UNAVAILABLE");
+  assert.deepEqual(analysis.marketContext.benchmarks, []);
+});
