@@ -9,7 +9,7 @@ export const SUPPORTED_SYMBOLS = [
   "ADAUSDT",
 ] as const;
 
-export const SUPPORTED_INTERVALS = ["1", "5", "15", "60", "240"] as const;
+export const SUPPORTED_INTERVALS = ["1", "5", "15", "60", "240", "D"] as const;
 
 // Live routes accept every active Bybit linear perpetual selected from /api/instruments.
 // The static list remains the deliberately bounded scanner/validation rotation.
@@ -22,6 +22,7 @@ export const INTERVAL_MS: Record<SupportedInterval, number> = {
   "15": 900_000,
   "60": 3_600_000,
   "240": 14_400_000,
+  "D": 86_400_000,
 };
 
 export const OI_INTERVAL: Record<SupportedInterval, string> = {
@@ -30,6 +31,7 @@ export const OI_INTERVAL: Record<SupportedInterval, string> = {
   "15": "15min",
   "60": "1h",
   "240": "4h",
+  "D": "1d",
 };
 
 export const RATIO_PERIOD: Record<SupportedInterval, string> = {
@@ -38,6 +40,7 @@ export const RATIO_PERIOD: Record<SupportedInterval, string> = {
   "15": "15min",
   "60": "1h",
   "240": "4h",
+  "D": "1d",
 };
 
 export const DATA_WINDOWS = {
@@ -98,6 +101,7 @@ export const TIMEFRAME_PLANS: Record<SupportedInterval, TimeframePlan> = {
   "15": { context: ["240", "60"], setup: "15", confirmation: "5" },
   "60": { context: ["240"], setup: "60", confirmation: "15" },
   "240": { context: ["240"], setup: "240", confirmation: "60" },
+  "D": { context: ["D"], setup: "D", confirmation: "240" },
 };
 
 export const STRATEGY = {

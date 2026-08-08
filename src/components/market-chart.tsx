@@ -35,8 +35,9 @@ import type { TrackedWhalePosition, WhaleTrackerSettings, WhaleTrackerSnapshot }
 import { restoreChartLogicalRange } from "@/lib/chart-viewport";
 import { heatmapIntensity, type LiquidityHeatmapFrame } from "@/lib/liquidity-heatmap";
 import { analyzeElliottWaves, applyElliottLiveCandle, type ElliottAnalysis, type ElliottWavePoint } from "@/lib/elliott-wave";
+import { analyzeClosedDailyCandles, applyDailyLivePrice, type DailyEntryStatus } from "@/lib/daily-candle-analysis";
 
-type LayerKey = "signals" | "liquidity" | "heatmap" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker" | "elliottWaves";
+type LayerKey = "signals" | "liquidity" | "heatmap" | "swings" | "openInterest" | "volume" | "funding" | "structure" | "higherTimeframes" | "orderFlow" | "whaleTracker" | "elliottWaves" | "dailyCandle";
 const layerLabels: Record<LayerKey, string> = {
   signals: "Signals",
   liquidity: "Estimated liquidity",
@@ -50,6 +51,7 @@ const layerLabels: Record<LayerKey, string> = {
   orderFlow: "ORDER FLOW PRESSURE",
   whaleTracker: "WHALE TRACKER",
   elliottWaves: "Волны Эллиотта",
+  dailyCandle: "Закрытая свеча 1D",
 };
 const defaultLayers: Record<LayerKey, boolean> = {
   signals: true,
@@ -64,11 +66,12 @@ const defaultLayers: Record<LayerKey, boolean> = {
   orderFlow: false,
   whaleTracker: false,
   elliottWaves: true,
+  dailyCandle: true,
 };
 const chartPresets: Record<"clean" | "flow" | "research", Record<LayerKey, boolean>> = {
   clean: { ...defaultLayers },
   flow: { ...defaultLayers, liquidity: false, heatmap: true, orderFlow: true },
-  research: { signals: true, liquidity: true, heatmap: true, swings: true, openInterest: true, volume: true, funding: true, structure: true, higherTimeframes: true, orderFlow: true, whaleTracker: true, elliottWaves: true },
+  research: { signals: true, liquidity: true, heatmap: true, swings: true, openInterest: true, volume: true, funding: true, structure: true, higherTimeframes: true, orderFlow: true, whaleTracker: true, elliottWaves: true, dailyCandle: true },
 };
 const CHART_LAYER_STORAGE = "axiom-flow:chart-layers:v4";
 const elliottStageLabels: Record<ElliottAnalysis["marketStage"], string> = {
@@ -81,6 +84,14 @@ const elliottStageLabels: Record<ElliottAnalysis["marketStage"], string> = {
   CORRECTION_A_DEVELOPING: "формируется коррекция A",
   CORRECTION_B_DEVELOPING: "формируется коррекция B",
   CORRECTION_C_DEVELOPING: "формируется коррекция C",
+};
+const dailyEntryLabels: Record<DailyEntryStatus, string> = {
+  WAITING_TRIGGER: "ожидание пробоя",
+  WAITING_RETEST: "ожидание ретеста",
+  IN_ENTRY_ZONE: "цена в зоне входа — нужно подтверждение",
+  TRIGGERED_AWAIT_CONFIRMATION: "уровень активирован — нужно закрытие подтверждающей свечи",
+  MISSED_WAIT_REASSESS: "вход упущен — не догонять цену",
+  INVALIDATED: "сценарий отменён",
 };
 
 type HistoryPayload = {
@@ -145,6 +156,8 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const viewportSaveTimerRef = useRef<number | null>(null);
   const restoredViewportRef = useRef("");
   const [candles, setCandles] = useState<Candle[]>([]);
+  const [dailyCandles, setDailyCandles] = useState<Candle[]>([]);
+  const [dailyHistoryError, setDailyHistoryError] = useState("");
   const [historyKey, setHistoryKey] = useState("");
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState("");
@@ -190,6 +203,22 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   useEffect(() => { orderFlowBarsRef.current = orderFlowBars; }, [orderFlowBars]);
   useEffect(() => {
     const controller = new AbortController();
+    const query = new URLSearchParams({ symbol, interval: "D", purpose: "visible", count: "180" });
+    fetch(`/api/history?${query}`, { signal: controller.signal }).then(async (response) => {
+      const payload = await response.json() as HistoryPayload & { error?: string };
+      if (!response.ok) throw new Error(payload.error || "Дневная история недоступна");
+      setDailyCandles(payload.candles);
+      setDailyHistoryError("");
+    }).catch((error) => {
+      if (!controller.signal.aborted) {
+        setDailyCandles([]);
+        setDailyHistoryError(error instanceof Error ? error.message : "Дневная история недоступна");
+      }
+    });
+    return () => controller.abort();
+  }, [symbol]);
+  useEffect(() => {
+    const controller = new AbortController();
     fetch(`/api/order-flow?symbol=${symbol}&interval=${interval}`, { signal: controller.signal }).then(async (response) => {
       const payload = await response.json() as { bars?: OrderFlowBar[]; persistence?: { durable?: boolean } };
       if (!response.ok) throw new Error("unavailable");
@@ -215,6 +244,16 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const structureEvents = useMemo(() => detectMarketStructure(candles).slice(-18), [candles]);
   const historicalElliottAnalysis = useMemo(() => analyzeElliottWaves(candles), [candles]);
   const elliottAnalysis = useMemo(() => applyElliottLiveCandle(historicalElliottAnalysis, liveCandle), [historicalElliottAnalysis, liveCandle]);
+  const historicalDailyAnalysis = useMemo(
+    () => analyzeClosedDailyCandles(interval === "D" ? candles : dailyCandles, Number.NaN),
+    [candles, dailyCandles, interval],
+  );
+  const dailyAnalysis = useMemo(() => applyDailyLivePrice(historicalDailyAnalysis, livePrice), [historicalDailyAnalysis, livePrice]);
+  const dailyEntry = dailyAnalysis.plan?.entry ?? null;
+  const dailyStop = dailyAnalysis.plan?.stop ?? null;
+  const dailyTarget = dailyAnalysis.plan?.target ?? null;
+  const dailyDirection = dailyAnalysis.plan?.direction ?? null;
+  const dailyPlanStatus = dailyAnalysis.plan?.status ?? null;
   const whalePosition = useMemo<TrackedWhalePosition | null>(() => {
     const positions = [whaleTracker?.long, whaleTracker?.short].filter((item): item is TrackedWhalePosition => Boolean(item));
     return positions.sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
@@ -618,6 +657,16 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         series.createPriceLine({ price, title, color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true })
       )));
     }
+    if (layers.dailyCandle && dailyEntry !== null && dailyStop !== null && dailyTarget !== null && dailyDirection && dailyPlanStatus && !["INVALIDATED", "MISSED_WAIT_REASSESS"].includes(dailyPlanStatus)) {
+      const dailyLines = [
+        [dailyEntry, `1D ${dailyDirection} ENTRY`, "#f4c95d", LineStyle.Solid],
+        [dailyStop, "1D STOP", "#f05a78", LineStyle.Dashed],
+        [dailyTarget, "1D TARGET", "#17d89b", LineStyle.Dashed],
+      ] as const;
+      priceLinesRef.current.push(...dailyLines.map(([price, title, color, lineStyle]) => series.createPriceLine({
+        price, title, color, lineWidth: title.includes("ENTRY") ? 2 : 1, lineStyle, axisLabelVisible: true,
+      })));
+    }
     if (layers.whaleTracker && whaleSettings.enabled && whalePosition) {
       if (whaleSettings.showWhaleVwap) priceLinesRef.current.push(series.createPriceLine({ price: whalePosition.whaleVwap, title: showLevelLabels ? "WHALE VWAP" : "", color: "#f4c95d", lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true }));
       if (whaleSettings.showEntryZone) priceLinesRef.current.push(
@@ -654,7 +703,7 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
       markers.sort((a, b) => Number(a.time) - Number(b.time));
     }
     markersRef.current?.setMarkers(showLevelLabels ? markers : markers.map((marker) => ({ ...marker, text: "" })));
-  }, [analysis, candles, historicalSignals, interval, layers, levels, market, showLevelLabels, signals, structureEvents, symbol, whalePosition, whaleSettings, whaleTracker]);
+  }, [analysis, candles, dailyDirection, dailyEntry, dailyPlanStatus, dailyStop, dailyTarget, historicalSignals, interval, layers, levels, market, showLevelLabels, signals, structureEvents, symbol, whalePosition, whaleSettings, whaleTracker]);
 
   useEffect(() => {
     if (!liveCandle || !candleSeriesRef.current || !volumeSeriesRef.current) return;
@@ -775,6 +824,10 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
   const projectionLabels = elliottAnalysis.scenarioState === "INVALIDATED"
     ? "сценарий отменён текущей ценой — требуется новый подтверждённый счёт"
     : elliottAnalysis.projection?.points.map((point) => `${point.label} ${formatPrice(point.priceLow)}–${formatPrice(point.priceHigh)}`).join(" · ") ?? "проекция недоступна";
+  const dailyPlanLabel = dailyAnalysis.plan
+    ? `Вход ${formatPrice(dailyAnalysis.plan.entry)} · стоп ${formatPrice(dailyAnalysis.plan.stop)} · цель ${formatPrice(dailyAnalysis.plan.target)}`
+    : dailyAnalysis.warnings[0] ?? "Условная точка входа не сформирована";
+  const dailyStateLabel = dailyAnalysis.plan ? dailyEntryLabels[dailyAnalysis.plan.status] : dailyAnalysis.status === "READY" ? "ожидание направленного подтверждения" : "нет достаточных дневных данных";
 
   return (
     <div className="pro-chart" ref={shellRef} tabIndex={0} onKeyDown={handleKeyboard}>
@@ -833,6 +886,13 @@ export function MarketChart({ symbol, interval, livePrice, fundingRate, analysis
         <canvas className="liquidity-heatmap-canvas" ref={heatmapCanvasRef} aria-hidden="true" />
         <canvas className="elliott-wave-canvas" ref={elliottCanvasRef} aria-hidden="true" />
         {layers.heatmap ? <span className="heatmap-legend">LIVE L50 HEATMAP · {liquidityHeatmap.length}s · SESSION ONLY</span> : null}
+        {layers.dailyCandle ? <div className={`daily-candle-legend ${dailyAnalysis.bias.toLowerCase()}`} aria-live="polite">
+          <div><b>ЗАКРЫТАЯ СВЕЧА 1D</b><span>{dailyAnalysis.closedAt ? new Date(dailyAnalysis.closedAt).toLocaleDateString("ru-RU") : dailyHistoryError || "загрузка"}</span></div>
+          <strong>{dailyAnalysis.bias === "BULLISH" ? "ВОСХОДЯЩИЙ КОНТЕКСТ" : dailyAnalysis.bias === "BEARISH" ? "НИСХОДЯЩИЙ КОНТЕКСТ" : "НЕЙТРАЛЬНО / ОЖИДАНИЕ"} · КАЧЕСТВО {dailyAnalysis.quality}%</strong>
+          <small>{dailyAnalysis.pattern.replaceAll("_", " ")} · {dailyAnalysis.regime}</small>
+          <em>{dailyPlanLabel}</em>
+          <i>{dailyStateLabel} · требуется младшее подтверждение · модель ещё не валидирована исторически</i>
+        </div> : null}
         {layers.elliottWaves ? <div className={`elliott-wave-legend ${elliottDirection?.toLowerCase() ?? "neutral"}`} aria-live="polite">
           <div><b>ВОЛНЫ ЭЛЛИОТТА</b><span>{elliottAnalysis.status === "SCENARIO_INVALIDATED" ? "сценарий отменён" : elliottStageLabels[elliottAnalysis.marketStage]}</span></div>
           {elliottDirection ? <strong>{elliottDirection === "BULLISH" ? "ВОСХОДЯЩИЙ СЧЁТ" : "НИСХОДЯЩИЙ СЧЁТ"} · КАЧЕСТВО {elliottConfidence}%{latestElliottPattern?.variant === "TRUNCATED_FIFTH_CANDIDATE" ? " · УСЕЧЁННАЯ 5?" : ""}</strong> : <strong>ОЖИДАНИЕ ПОДТВЕРЖДЁННЫХ ЭКСТРЕМУМОВ</strong>}

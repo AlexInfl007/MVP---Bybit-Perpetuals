@@ -59,6 +59,7 @@ const timeframes = [
   ["15", "15m"],
   ["60", "1h"],
   ["240", "4h"],
+  ["D", "1D"],
 ] as const;
 type Locale = "en" | "ru";
 const localeKey = "axiom-flow:locale";
@@ -930,7 +931,7 @@ export default function Terminal() {
             )}
             <div className="chartfoot">
               <span>{locale === "ru" ? "ОЦЕНОЧНЫЕ ГИПОТЕЗЫ ЛИКВИДНОСТИ · НЕ ГАРАНТИРОВАННЫЕ ОРДЕРА" : "ESTIMATED LIQUIDITY HYPOTHESES · NOT GUARANTEED ORDERS"}</span>
-              <span>{locale === "ru" ? "Анализ закрытой свечи" : "Closed-candle analysis"} · {interval}m</span>
+              <span>{locale === "ru" ? "Анализ закрытой свечи" : "Closed-candle analysis"} · {interval === "D" ? "1D" : `${interval}m`}</span>
             </div>
             <div className="terminal-research-panels">
               <WhaleTrackerPanel symbol={symbol} interval={interval} snapshot={stream.whaleTracker} settings={whaleSettings} onSettings={updateWhaleSettings} />
